@@ -12,7 +12,7 @@
     <svg class="brand-icon" viewBox="0 0 48 48" aria-hidden="true"><rect x="2" y="2" width="44" height="44" rx="10" fill="#0a2a54"/><ellipse cx="19" cy="27" rx="9" ry="7" fill="#38bdf8"/><ellipse cx="28" cy="22" rx="9" ry="9" fill="#7dd3fc"/><rect x="14" y="26" width="20" height="8" fill="#7dd3fc"/><polygon points="21,21 21,31 30,26" fill="#ffffff"/></svg>
     <div>
       <h1>流雲模擬器</h1>
-      <p class="subtitle">Windows 版 · 第一頁 MVP（實例管理）v0.1.2</p>
+      <p class="subtitle">Windows 版 · 實例管理＋畫面嵌入＋鍵鼠映射 v0.2.0</p>
     </div>
   </div>
   <div class="env-chips" id="envChips">
@@ -108,6 +108,62 @@
     <p class="hint">首次使用某個 Android 版本會先下載該系統映像（約 1GB），建立時間較長。</p>
   </section>
 
+  <!-- 第二頁：畫面嵌入＋鍵鼠映射 -->
+  <section class="card" id="embedCard">
+    <div class="section-head">
+      <h2>畫面嵌入與鍵鼠映射</h2>
+      <span class="chip chip-unknown" id="previewChip">預覽未啟動</span>
+    </div>
+    <p>嵌入模式啟動的實例不開官方視窗，畫面顯示在這裡。<b>預覽級</b>：adb 截圖輪詢約 1–3 fps、延遲約 0.3–1 秒，不是即時串流；點擊/拖曳與鍵盤映射經 adb 轉發。需要流暢操作請用一般啟動的官方視窗。</p>
+    <div class="embed-layout">
+      <div class="preview-box" id="previewBox" tabindex="0" aria-label="模擬器預覽畫面，點擊後可用鍵盤映射">
+        <img id="previewImg" alt="模擬器畫面預覽" draggable="false" hidden>
+        <p class="empty" id="previewEmpty">尚無畫面。用「嵌入啟動」開一個實例，或選已執行實例按「顯示預覽」。</p>
+        <div class="preview-markers" id="previewMarkers"></div>
+      </div>
+      <div class="embed-side">
+        <label>預覽實例
+          <select id="previewInstance"></select>
+        </label>
+        <div class="row">
+          <button class="btn btn-primary btn-sm" id="btnPreviewToggle" type="button">顯示預覽</button>
+          <span class="hint" id="previewFps"></span>
+        </div>
+        <label>映射 Profile
+          <select id="profileSelect"></select>
+        </label>
+        <div class="row">
+          <button class="btn btn-ghost btn-sm" id="btnAddProfile" type="button">＋ 新 Profile</button>
+          <button class="btn btn-ghost btn-sm" id="btnSaveProfiles" type="button">儲存映射</button>
+        </div>
+        <p class="hint">點預覽畫面取得焦點後，按鍵依映射生效。新增映射：按「擷取按鍵」後按一個鍵，選動作，點按類再點預覽畫面定座標（比例儲存，換解析度自動換算）。</p>
+        <div class="map-form">
+          <button class="btn btn-ghost btn-sm" id="btnCaptureKey" type="button">擷取按鍵</button>
+          <span class="map-key" id="mapKeyLabel">未選按鍵</span>
+          <select id="mapAction">
+            <option value="tap">點按座標</option>
+            <option value="swipe-up">滑動：上</option>
+            <option value="swipe-down">滑動：下</option>
+            <option value="swipe-left">滑動：左</option>
+            <option value="swipe-right">滑動：右</option>
+            <option value="keyevent">Android 按鍵</option>
+          </select>
+          <select id="mapKeyevent">
+            <option value="4">返回（Back）</option>
+            <option value="3">主畫面（Home）</option>
+            <option value="66">Enter</option>
+            <option value="67">刪除（Del）</option>
+            <option value="62">空白（Space）</option>
+            <option value="187">最近應用</option>
+          </select>
+          <button class="btn btn-primary btn-sm" id="btnAddMapping" type="button">加入映射</button>
+        </div>
+        <p class="hint" id="mapHint"></p>
+        <div id="mappingList" class="mapping-list"></div>
+      </div>
+    </div>
+  </section>
+
   <!-- APK 拖放 -->
   <section class="card drop-card" id="dropCard">
     <h2>安裝 APK</h2>
@@ -127,7 +183,7 @@
   </section>
 
   <footer class="foot">
-    底層引擎：Google 官方 Android Emulator。google_apis 映像無 Google Play 商店與 Play 認證；高幀遊戲效能以官方引擎為上限。鍵鼠映射、巨集、快照、畫面嵌入列第二頁。
+    底層引擎：Google 官方 Android Emulator。google_apis 映像無 Google Play 商店與 Play 認證；高幀遊戲效能以官方引擎為上限。畫面嵌入為預覽級（1–3 fps），巨集、快照、gRPC 串流嵌入列後續。
   </footer>
 </main>
 <script src="main.js"></script>

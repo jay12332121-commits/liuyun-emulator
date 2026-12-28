@@ -1,4 +1,7 @@
-// 流雲模擬器 Windows 版 — 第一頁 MVP（實例管理）
+// 流雲模擬器 Windows 版 — 第一頁實例管理＋第二頁畫面嵌入（預覽級）/鍵鼠映射/克隆
+// 第二頁嵌入採 adb screencap 輪詢預覽（約 1–3 fps，非 gRPC 串流級）：
+// 官方 EmulatorController gRPC（-qt-hide-window -grpc）需 tonic+prost+protoc 建置，
+// 且串流行為無法在開發環境驗證，風險高；待後續專版再評估，介面與 README 誠實標示。
 // 底層呼叫 Google 官方 Android Emulator / SDK 工具，不內含、不轉散布 SDK 元件：
 // 首次啟動經使用者同意授權後，才從 Google 官方下載。
 // 注意：本程式碼在 Linux 環境撰寫，未經 Windows 編譯驗證（見 README）。
@@ -819,7 +822,7 @@ async fn create_instance(req: CreateReq) -> Result<String, String> {
         .map_err(|e| e.to_string())?
 }
 
-fn start_instance_inner(name: String) -> Result<String, String> {
+fn start_instance_inner(name: String, embedded: bool) -> Result<String, String> {
     if !emulator_exe().exists() {
         return Err("尚未安裝模擬器引擎，請先完成首次安裝。".to_string());
     }
@@ -839,6 +842,10 @@ fn start_instance_inner(name: String) -> Result<String, String> {
     let mut cmd = base_command(&emulator_exe().to_string_lossy());
     // 不強制 -accel on：加速未就緒時讓官方引擎自行降級並在訊息中警告。
     cmd.args(["-avd", &name, "-no-boot-anim"]);
+    if embedded {
+        // 嵌入模式：不開官方視窗，畫面由主視窗 adb 預覽顯示（預覽級幀率）。
+        cmd.args(["-no-window", "-gpu", "host"]);
+    }
     match log_file {
         Some(f) => {
             if let Ok(f2) = f.try_clone() {
@@ -881,8 +888,9 @@ fn start_instance_inner(name: String) -> Result<String, String> {
 }
 
 #[tauri::command]
-async fn start_instance(name: String) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || start_instance_inner(name))
+async fn start_instance(name: String, embedded: Option<bool>) -> Result<String, String> {
+    let embedded = embedded.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || start_instance_inner(name, embedded))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -1104,6 +1112,272 @@ async fn take_screenshot() -> Result<ScreenshotResult, String> {
     .map_err(|e| e.to_string())?
 }
 
+// ---------- 第二頁：畫面嵌入預覽、觸控/按鍵轉發、映射 profile、克隆 ----------
+
+/// 執行指令並回傳原始 stdout bytes（screencap PNG 不能經文字轉換）。
+fn run_cmd_binary(program: &str, args: &[&str], timeout_secs: u64) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let mut cmd = base_command(program);
+    cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::null());
+    let mut child = cmd.spawn().map_err(|e| format!("無法執行 {}：{}", program, e))?;
+    let mut out_pipe = child.stdout.take();
+    let out_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(p) = out_pipe.as_mut() {
+            let _ = p.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = out_thread.join();
+                    return Err(format!("{} 執行逾時（超過 {} 秒）。", program, timeout_secs));
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => return Err(format!("等待 {} 結束失敗：{}", program, e)),
+        }
+    }
+    Ok(out_thread.join().unwrap_or_default())
+}
+
+fn serial_of(name: &str) -> Result<String, String> {
+    match running_map().get(name) {
+        Some(s) if !s.is_empty() => Ok(s.clone()),
+        Some(_) => Err(format!("實例 {} 還在開機（adb 尚未連上），請稍候。", name)),
+        None => Err(format!("實例 {} 沒有在執行，請先啟動。", name)),
+    }
+}
+
+fn screen_size(serial: &str) -> Result<(u32, u32), String> {
+    let out = run_cmd_timeout(&adb_exe().to_string_lossy(), &["-s", serial, "shell", "wm", "size"], 15)?;
+    // 格式：Physical size: 1080x2400（可能另有 Override size，取最後一行）
+    let mut found: Option<(u32, u32)> = None;
+    for line in out.lines() {
+        if let Some((_, wh)) = line.rsplit_once(": ") {
+            if let Some((w, h)) = wh.trim().split_once('x') {
+                if let (Ok(w), Ok(h)) = (w.trim().parse::<u32>(), h.trim().parse::<u32>()) {
+                    found = Some((w, h));
+                }
+            }
+        }
+    }
+    found.ok_or_else(|| "無法取得實例螢幕尺寸。".to_string())
+}
+
+fn ratio_to_px(ratio: f64, total: u32) -> u32 {
+    let r = ratio.clamp(0.0, 1.0);
+    ((r * total as f64).round() as u32).min(total.saturating_sub(1))
+}
+
+#[derive(Serialize)]
+struct PreviewFrame {
+    data_url: String,
+    width: u32,
+    height: u32,
+}
+
+/// 預覽級畫面：adb exec-out screencap 單幀 PNG。前端輪詢，實際約 1–3 fps，
+/// 延遲約 0.3–1 秒；不是 gRPC 串流，介面與 README 均誠實標示。
+#[tauri::command]
+async fn preview_frame(name: String) -> Result<PreviewFrame, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let serial = serial_of(&name)?;
+        let data = run_cmd_binary(
+            &adb_exe().to_string_lossy(),
+            &["-s", &serial, "exec-out", "screencap", "-p"],
+            20,
+        )?;
+        if data.len() < 24 || data[0..4] != [0x89, b'P', b'N', b'G'] {
+            return Err("預覽畫面取得失敗（實例可能還在開機），稍後自動重試。".to_string());
+        }
+        // PNG IHDR：寬高在 bytes 16..24（big-endian）
+        let width = u32::from_be_bytes([data[16], data[17], data[18], data[19]]);
+        let height = u32::from_be_bytes([data[20], data[21], data[22], data[23]]);
+        Ok(PreviewFrame {
+            data_url: format!("data:image/png;base64,{}", base64_encode(&data)),
+            width,
+            height,
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn send_tap(name: String, x_ratio: f64, y_ratio: f64) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let serial = serial_of(&name)?;
+        let (w, h) = screen_size(&serial)?;
+        let x = ratio_to_px(x_ratio, w).to_string();
+        let y = ratio_to_px(y_ratio, h).to_string();
+        run_cmd_timeout(&adb_exe().to_string_lossy(), &["-s", &serial, "shell", "input", "tap", &x, &y], 15)?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn send_swipe(
+    name: String,
+    x1_ratio: f64,
+    y1_ratio: f64,
+    x2_ratio: f64,
+    y2_ratio: f64,
+    duration_ms: u32,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let serial = serial_of(&name)?;
+        let (w, h) = screen_size(&serial)?;
+        let dur = duration_ms.clamp(50, 3000).to_string();
+        run_cmd_timeout(
+            &adb_exe().to_string_lossy(),
+            &[
+                "-s", &serial, "shell", "input", "swipe",
+                &ratio_to_px(x1_ratio, w).to_string(),
+                &ratio_to_px(y1_ratio, h).to_string(),
+                &ratio_to_px(x2_ratio, w).to_string(),
+                &ratio_to_px(y2_ratio, h).to_string(),
+                &dur,
+            ],
+            15,
+        )?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn send_keyevent(name: String, code: u32) -> Result<(), String> {
+    if code > 300 {
+        return Err("不支援的按鍵代碼。".to_string());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let serial = serial_of(&name)?;
+        run_cmd_timeout(
+            &adb_exe().to_string_lossy(),
+            &["-s", &serial, "shell", "input", "keyevent", &code.to_string()],
+            15,
+        )?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// 映射 profile 存 JSON 檔（%LOCALAPPDATA%\LiuyunEmulator\keymap-profiles.json）。
+fn profiles_path() -> PathBuf {
+    app_root().join("keymap-profiles.json")
+}
+
+#[tauri::command]
+async fn load_profiles() -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        match fs::read_to_string(profiles_path()) {
+            Ok(text) => {
+                // 驗證是合法 JSON，壞檔回空字串讓前端用預設 profile，不假裝讀到。
+                if serde_json::from_str::<serde_json::Value>(&text).is_ok() {
+                    Ok(text)
+                } else {
+                    Ok(String::new())
+                }
+            }
+            Err(_) => Ok(String::new()),
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn save_profiles(json: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        serde_json::from_str::<serde_json::Value>(&json)
+            .map_err(|e| format!("映射設定格式錯誤，未儲存：{}", e))?;
+        if json.len() > 1_000_000 {
+            return Err("映射設定過大，未儲存。".to_string());
+        }
+        fs::create_dir_all(app_root()).map_err(|e| format!("無法建立程式目錄：{}", e))?;
+        fs::write(profiles_path(), &json).map_err(|e| format!("儲存映射設定失敗：{}", e))?;
+        Ok("映射設定已儲存。".to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+    fs::create_dir_all(dst).map_err(|e| format!("建立目錄失敗：{}", e))?;
+    for entry in fs::read_dir(src).map_err(|e| e.to_string())?.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        // 跳過鎖定檔與快照（快照含舊實例狀態，克隆應冷開機）
+        if name.ends_with(".lock") || name == "snapshots" || name == "multiinstance.lock" {
+            continue;
+        }
+        let from = entry.path();
+        let to = dst.join(&name);
+        if from.is_dir() {
+            copy_dir_recursive(&from, &to)?;
+        } else {
+            fs::copy(&from, &to).map_err(|e| format!("複製 {} 失敗：{}", name, e))?;
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn clone_instance(name: String, new_name: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let new_name = new_name.trim().to_string();
+        if new_name.is_empty()
+            || new_name.len() > 64
+            || !new_name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
+            return Err("新實例名稱只能用英文、數字、底線與連字號（最長 64 字）。".to_string());
+        }
+        if !avd_ini_path(&name).exists() {
+            return Err(format!("找不到實例「{}」。", name));
+        }
+        if avd_ini_path(&new_name).exists() || avd_dir_path(&new_name).exists() {
+            return Err(format!("實例名稱「{}」已存在，請換一個名稱。", new_name));
+        }
+        if running_map().contains_key(&name) {
+            return Err(format!("實例 {} 執行中，請先停止再克隆（避免複製到寫入中的資料）。", name));
+        }
+        let src_dir = avd_dir_path(&name);
+        let dst_dir = avd_dir_path(&new_name);
+        if let Err(e) = copy_dir_recursive(&src_dir, &dst_dir) {
+            let _ = fs::remove_dir_all(&dst_dir);
+            return Err(format!("克隆失敗（半成品已清理）：{}", e));
+        }
+        // 新 ini 指向新目錄；config 內顯示名同步改名
+        let ini_text = format!(
+            "avd.ini.encoding=UTF-8\npath={}\npath.rel=avd/{}.avd\ntarget=android-34\n",
+            dst_dir.display(),
+            new_name
+        );
+        // target 以原 ini 為準，避免 API 版本寫錯
+        let orig_ini = parse_ini(&avd_ini_path(&name));
+        let target = orig_ini.get("target").cloned().unwrap_or_else(|| "android-34".to_string());
+        let ini_text = ini_text.replace("target=android-34", &format!("target={}", target));
+        if let Err(e) = fs::write(avd_ini_path(&new_name), ini_text) {
+            cleanup_avd_files(&new_name);
+            return Err(format!("克隆失敗（半成品已清理）：{}", e));
+        }
+        let _ = patch_config(&dst_dir, &[("avd.ini.displayname", new_name.clone())]);
+        Ok(format!("已克隆實例 {} → {}（快照未複製，首次冷開機）。", name, new_name))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 fn open_url(url: String) -> Result<(), String> {
     if !url.starts_with("https://")
@@ -1130,6 +1404,13 @@ pub fn run() {
             delete_instance,
             install_apk,
             take_screenshot,
+            preview_frame,
+            send_tap,
+            send_swipe,
+            send_keyevent,
+            load_profiles,
+            save_profiles,
+            clone_instance,
             open_url
         ])
         .run(tauri::generate_context!())

@@ -1,5 +1,5 @@
 "use strict";
-// 流雲模擬器第一頁前端：呼叫 Rust 後端指令（Tauri withGlobalTauri）
+// 流雲模擬器前端：第一頁實例管理＋第二頁畫面嵌入（預覽級）/鍵鼠映射/克隆
 const invoke = window.__TAURI__ && window.__TAURI__.core.invoke;
 const listen = window.__TAURI__ && window.__TAURI__.event.listen;
 
@@ -65,6 +65,7 @@ async function refreshInstances() {
   const grid = $("instanceGrid");
   try {
     const list = await invoke("list_instances");
+    syncPreviewOptions(list);
     // 內容沒變就不重繪，避免每 8 秒刷新閃爍、按鈕失焦
     const signature = JSON.stringify(list) + "|" + [...busyInstances].sort().join(",");
     if (signature === lastInstanceSignature) return;
@@ -109,8 +110,11 @@ async function refreshInstances() {
       };
       if (inst.running) {
         actions.appendChild(mkBtn("停止", "btn-ghost", () => act("stop_instance", inst.name)));
+        actions.appendChild(mkBtn("顯示預覽", "btn-ghost", () => showPreview(inst.name)));
       } else {
         actions.appendChild(mkBtn("啟動", "btn-primary", () => act("start_instance", inst.name)));
+        actions.appendChild(mkBtn("嵌入啟動", "btn-ghost", () => startEmbedded(inst.name)));
+        actions.appendChild(mkBtn("克隆", "btn-ghost", () => cloneInstance(inst.name)));
       }
       actions.appendChild(mkBtn("刪除", "btn-danger", () => {
         if (confirm(`確定刪除實例「${inst.name}」？資料會一併移除。`)) {
@@ -296,8 +300,396 @@ $("btnRefreshEnv").addEventListener("click", async () => {
   }
 });
 
+// ---------- 第二頁：畫面嵌入預覽（adb 輪詢，預覽級 1–3 fps）＋鍵鼠映射 ----------
+
+let previewName = "";
+let previewTimer = null;
+let previewBusy = false;
+let previewFrames = 0;
+let previewFpsAt = Date.now();
+
+function syncPreviewOptions(list) {
+  const sel = $("previewInstance");
+  const current = sel.value;
+  const running = list.filter((i) => i.running).map((i) => i.name);
+  const names = running.length ? running : list.map((i) => i.name);
+  const signature = names.join(",");
+  if (sel.dataset.signature === signature) return;
+  sel.dataset.signature = signature;
+  sel.innerHTML = "";
+  for (const n of names) {
+    const opt = document.createElement("option");
+    opt.value = n;
+    opt.textContent = n + (running.includes(n) ? "（執行中）" : "");
+    sel.appendChild(opt);
+  }
+  if (names.includes(current)) sel.value = current;
+  else if (previewName && names.includes(previewName)) sel.value = previewName;
+}
+
+async function startEmbedded(name) {
+  if (busyInstances.has(name)) return;
+  busyInstances.add(name);
+  lastInstanceSignature = null;
+  refreshInstances();
+  try {
+    logMsg(await invoke("start_instance", { name, embedded: true }));
+    showPreview(name);
+  } catch (e) {
+    logMsg("嵌入啟動失敗：" + e);
+  } finally {
+    busyInstances.delete(name);
+    lastInstanceSignature = null;
+    setTimeout(refreshInstances, 800);
+  }
+}
+
+async function cloneInstance(name) {
+  const newName = prompt(`克隆實例「${name}」，新名稱（英文/數字/底線）：`, name + "_copy");
+  if (!newName) return;
+  try {
+    logMsg("克隆中，實例資料大時需一些時間…");
+    logMsg(await invoke("clone_instance", { name, newName: newName.trim() }));
+  } catch (e) {
+    logMsg("克隆失敗：" + e);
+  } finally {
+    lastInstanceSignature = null;
+    refreshInstances();
+  }
+}
+
+function setPreviewChip(text, ok) {
+  const chip = $("previewChip");
+  chip.textContent = text;
+  chip.className = "chip " + (ok ? "chip-ok" : "chip-unknown");
+}
+
+async function previewTick() {
+  if (previewBusy || !previewName) return;
+  previewBusy = true;
+  try {
+    const frame = await invoke("preview_frame", { name: previewName });
+    const img = $("previewImg");
+    img.src = frame.data_url;
+    img.hidden = false;
+    $("previewEmpty").hidden = true;
+    setPreviewChip(`預覽中：${previewName}（${frame.width}×${frame.height}）`, true);
+    previewFrames += 1;
+    const now = Date.now();
+    if (now - previewFpsAt >= 3000) {
+      const fps = (previewFrames * 1000 / (now - previewFpsAt)).toFixed(1);
+      $("previewFps").textContent = `約 ${fps} fps（預覽級）`;
+      previewFrames = 0;
+      previewFpsAt = now;
+    }
+    renderMarkers();
+  } catch (e) {
+    setPreviewChip("預覽等待中：" + previewName, false);
+    $("previewFps").textContent = String(e);
+  } finally {
+    previewBusy = false;
+  }
+}
+
+function showPreview(name) {
+  previewName = name;
+  const sel = $("previewInstance");
+  if ([...sel.options].some((o) => o.value === name)) sel.value = name;
+  $("btnPreviewToggle").textContent = "停止預覽";
+  previewFrames = 0;
+  previewFpsAt = Date.now();
+  if (previewTimer) clearInterval(previewTimer);
+  previewTick();
+  // 輪詢間隔 600ms；單幀擷取本身約 0.3–1 秒，實際約 1–3 fps。
+  previewTimer = setInterval(previewTick, 600);
+  $("embedCard").scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
+function stopPreview() {
+  previewName = "";
+  if (previewTimer) clearInterval(previewTimer);
+  previewTimer = null;
+  $("btnPreviewToggle").textContent = "顯示預覽";
+  setPreviewChip("預覽未啟動", false);
+  $("previewFps").textContent = "";
+}
+
+$("btnPreviewToggle").addEventListener("click", () => {
+  if (previewTimer) {
+    stopPreview();
+    return;
+  }
+  const name = $("previewInstance").value;
+  if (!name) {
+    logMsg("尚無實例可預覽，請先建立並啟動實例。");
+    return;
+  }
+  showPreview(name);
+});
+$("previewInstance").addEventListener("change", (e) => {
+  if (previewTimer) showPreview(e.target.value);
+});
+
+// 滑鼠觸控：短按=點按，拖曳=滑動；座標以比例傳後端依解析度換算。
+let pointerStart = null;
+let armingPoint = false; // 新增點按映射時，下一次點預覽定座標
+function previewRatio(event) {
+  const rect = $("previewImg").getBoundingClientRect();
+  if (!rect.width || !rect.height) return null;
+  return {
+    x: Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width)),
+    y: Math.min(1, Math.max(0, (event.clientY - rect.top) / rect.height)),
+  };
+}
+$("previewBox").addEventListener("pointerdown", (event) => {
+  $("previewBox").focus();
+  const p = previewRatio(event);
+  if (!p) return;
+  if (armingPoint) {
+    pendingPoint = p;
+    armingPoint = false;
+    $("mapHint").textContent = `座標已定：${Math.round(p.x * 100)}%, ${Math.round(p.y * 100)}%，按「加入映射」完成。`;
+    renderMarkers();
+    return;
+  }
+  pointerStart = { ...p, at: Date.now() };
+});
+$("previewBox").addEventListener("pointerup", async (event) => {
+  if (!pointerStart || !previewName) return;
+  const start = pointerStart;
+  pointerStart = null;
+  const end = previewRatio(event);
+  if (!end) return;
+  const dist = Math.hypot(end.x - start.x, end.y - start.y);
+  try {
+    if (dist < 0.02) {
+      await invoke("send_tap", { name: previewName, xRatio: end.x, yRatio: end.y });
+    } else {
+      const dur = Math.min(1000, Math.max(100, Date.now() - start.at));
+      await invoke("send_swipe", {
+        name: previewName, x1Ratio: start.x, y1Ratio: start.y,
+        x2Ratio: end.x, y2Ratio: end.y, durationMs: dur,
+      });
+    }
+    previewTick();
+  } catch (e) {
+    logMsg("觸控轉發失敗：" + e);
+  }
+});
+$("previewBox").addEventListener("focus", () => $("previewBox").classList.add("focused"));
+$("previewBox").addEventListener("blur", () => $("previewBox").classList.remove("focused"));
+
+// 鍵鼠映射 profiles（JSON 存後端檔案，座標比例儲存）
+const DEFAULT_PROFILES = [{
+  name: "通用",
+  mappings: [
+    { key: "KeyW", action: "swipe-up" },
+    { key: "KeyS", action: "swipe-down" },
+    { key: "KeyA", action: "swipe-left" },
+    { key: "KeyD", action: "swipe-right" },
+    { key: "Escape", action: "keyevent", code: 4 },
+    { key: "Enter", action: "keyevent", code: 66 },
+    { key: "Space", action: "tap", x: 0.5, y: 0.5 },
+  ],
+}];
+let profiles = JSON.parse(JSON.stringify(DEFAULT_PROFILES));
+let capturedKey = "";
+let pendingPoint = null;
+
+function currentProfile() {
+  const name = $("profileSelect").value;
+  return profiles.find((p) => p.name === name) || profiles[0];
+}
+function actionLabel(m) {
+  const labels = {
+    "tap": `點按 ${Math.round((m.x || 0) * 100)}%, ${Math.round((m.y || 0) * 100)}%`,
+    "swipe-up": "滑動上", "swipe-down": "滑動下",
+    "swipe-left": "滑動左", "swipe-right": "滑動右",
+    "keyevent": "Android 按鍵 " + m.code,
+  };
+  return labels[m.action] || m.action;
+}
+function renderProfiles() {
+  const sel = $("profileSelect");
+  const current = sel.value;
+  sel.innerHTML = "";
+  for (const p of profiles) {
+    const opt = document.createElement("option");
+    opt.value = p.name;
+    opt.textContent = p.name;
+    sel.appendChild(opt);
+  }
+  if (profiles.some((p) => p.name === current)) sel.value = current;
+  renderMappings();
+}
+function renderMappings() {
+  const list = $("mappingList");
+  list.innerHTML = "";
+  const profile = currentProfile();
+  if (!profile || !profile.mappings.length) {
+    list.innerHTML = '<p class="empty">此 Profile 尚無映射。</p>';
+    renderMarkers();
+    return;
+  }
+  profile.mappings.forEach((m, idx) => {
+    const row = document.createElement("div");
+    row.className = "mapping-row";
+    const text = document.createElement("span");
+    const b = document.createElement("b");
+    b.textContent = m.key;
+    text.append(b, document.createTextNode(" → " + actionLabel(m)));
+    const del = document.createElement("button");
+    del.type = "button";
+    del.className = "btn btn-danger btn-sm";
+    del.textContent = "刪除";
+    del.addEventListener("click", () => {
+      profile.mappings.splice(idx, 1);
+      renderMappings();
+    });
+    row.append(text, del);
+    list.appendChild(row);
+  });
+  renderMarkers();
+}
+function renderMarkers() {
+  const box = $("previewMarkers");
+  const img = $("previewImg");
+  box.innerHTML = "";
+  if (img.hidden) return;
+  const boxRect = $("previewBox").getBoundingClientRect();
+  const imgRect = img.getBoundingClientRect();
+  const profile = currentProfile();
+  if (!profile) return;
+  for (const m of profile.mappings) {
+    if (m.action !== "tap") continue;
+    const el = document.createElement("span");
+    el.className = "marker";
+    el.textContent = m.key.replace("Key", "");
+    el.style.left = (imgRect.left - boxRect.left + m.x * imgRect.width) + "px";
+    el.style.top = (imgRect.top - boxRect.top + m.y * imgRect.height) + "px";
+    box.appendChild(el);
+  }
+  if (pendingPoint) {
+    const el = document.createElement("span");
+    el.className = "marker";
+    el.textContent = "新座標";
+    el.style.left = (imgRect.left - boxRect.left + pendingPoint.x * imgRect.width) + "px";
+    el.style.top = (imgRect.top - boxRect.top + pendingPoint.y * imgRect.height) + "px";
+    box.appendChild(el);
+  }
+}
+
+$("profileSelect").addEventListener("change", renderMappings);
+$("btnAddProfile").addEventListener("click", () => {
+  const name = prompt("新 Profile 名稱：", "遊戲" + (profiles.length + 1));
+  if (!name || !name.trim()) return;
+  if (profiles.some((p) => p.name === name.trim())) {
+    logMsg("Profile 名稱已存在。");
+    return;
+  }
+  profiles.push({ name: name.trim(), mappings: [] });
+  renderProfiles();
+  $("profileSelect").value = name.trim();
+  renderMappings();
+});
+$("btnSaveProfiles").addEventListener("click", async () => {
+  try {
+    logMsg(await invoke("save_profiles", { json: JSON.stringify(profiles) }));
+  } catch (e) {
+    logMsg("儲存映射失敗：" + e);
+  }
+});
+$("btnCaptureKey").addEventListener("click", () => {
+  $("mapKeyLabel").textContent = "請按一個鍵…";
+  const handler = (event) => {
+    event.preventDefault();
+    capturedKey = event.code;
+    $("mapKeyLabel").textContent = capturedKey;
+    window.removeEventListener("keydown", handler, true);
+  };
+  window.addEventListener("keydown", handler, true);
+});
+$("mapAction").addEventListener("change", (e) => {
+  if (e.target.value === "tap") {
+    armingPoint = true;
+    $("mapHint").textContent = "點一下預覽畫面定座標（先顯示預覽才有畫面可點）。";
+  } else {
+    armingPoint = false;
+    $("mapHint").textContent = "";
+  }
+});
+$("btnAddMapping").addEventListener("click", () => {
+  if (!capturedKey) {
+    $("mapHint").textContent = "先按「擷取按鍵」選一個鍵。";
+    return;
+  }
+  const action = $("mapAction").value;
+  const mapping = { key: capturedKey, action };
+  if (action === "tap") {
+    if (!pendingPoint) {
+      armingPoint = true;
+      $("mapHint").textContent = "點一下預覽畫面定座標，再按加入映射。";
+      return;
+    }
+    mapping.x = pendingPoint.x;
+    mapping.y = pendingPoint.y;
+  }
+  if (action === "keyevent") mapping.code = Number($("mapKeyevent").value);
+  const profile = currentProfile();
+  profile.mappings = profile.mappings.filter((m) => m.key !== capturedKey);
+  profile.mappings.push(mapping);
+  pendingPoint = null;
+  capturedKey = "";
+  $("mapKeyLabel").textContent = "未選按鍵";
+  $("mapHint").textContent = "已加入，記得按「儲存映射」。";
+  renderMappings();
+});
+
+const SWIPE_PRESETS = {
+  "swipe-up": [0.5, 0.7, 0.5, 0.35],
+  "swipe-down": [0.5, 0.35, 0.5, 0.7],
+  "swipe-left": [0.75, 0.5, 0.25, 0.5],
+  "swipe-right": [0.25, 0.5, 0.75, 0.5],
+};
+$("previewBox").addEventListener("keydown", async (event) => {
+  if (!previewName) return;
+  const profile = currentProfile();
+  const mapping = profile && profile.mappings.find((m) => m.key === event.code);
+  if (!mapping) return;
+  event.preventDefault();
+  try {
+    if (mapping.action === "tap") {
+      await invoke("send_tap", { name: previewName, xRatio: mapping.x, yRatio: mapping.y });
+    } else if (SWIPE_PRESETS[mapping.action]) {
+      const [x1, y1, x2, y2] = SWIPE_PRESETS[mapping.action];
+      await invoke("send_swipe", {
+        name: previewName, x1Ratio: x1, y1Ratio: y1, x2Ratio: x2, y2Ratio: y2, durationMs: 250,
+      });
+    } else if (mapping.action === "keyevent") {
+      await invoke("send_keyevent", { name: previewName, code: mapping.code });
+    }
+    previewTick();
+  } catch (e) {
+    logMsg("鍵盤映射轉發失敗：" + e);
+  }
+});
+
+async function loadProfiles() {
+  try {
+    const text = await invoke("load_profiles");
+    if (text) {
+      const parsed = JSON.parse(text);
+      if (Array.isArray(parsed) && parsed.length) profiles = parsed;
+    }
+  } catch (e) {
+    logMsg("讀取映射設定失敗，使用預設 Profile：" + e);
+  }
+  renderProfiles();
+}
+
 (async () => {
   await refreshEnv();
   await refreshInstances();
+  await loadProfiles();
   setInterval(refreshInstances, 8000);
 })();
