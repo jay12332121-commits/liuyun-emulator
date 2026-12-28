@@ -972,15 +972,15 @@ struct StreamStatus {
     message: String,
 }
 
-/// RGBA8888（官方註明 bottom-up）翻正後轉 JPEG；失敗回 None 丟棄該幀。
+/// RGBA8888 轉 JPEG；失敗回 None 丟棄該幀。
+/// 實機驗證（2026-12-28）：此引擎版本串流幀為 top-down，翻正反而上下顛倒，故不翻。
 fn encode_rgba_jpeg(data: &[u8], width: u32, height: u32, quality: u8) -> Option<Vec<u8>> {
     let expected = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
     if data.len() < expected {
         return None;
     }
     let img = image::RgbaImage::from_raw(width, height, data[..expected].to_vec())?;
-    let flipped = image::imageops::flip_vertical(&img);
-    let rgb = image::DynamicImage::ImageRgba8(flipped).to_rgb8();
+    let rgb = image::DynamicImage::ImageRgba8(img).to_rgb8();
     let mut buf: Vec<u8> = Vec::new();
     let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, quality);
     encoder.encode_image(&rgb).ok()?;
