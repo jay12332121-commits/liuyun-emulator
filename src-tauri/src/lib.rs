@@ -1,5 +1,5 @@
 // 流雲模擬器 Windows 版 — 第一頁實例管理＋第二頁畫面嵌入（預覽級）/鍵鼠映射/克隆
-// 第二頁嵌入採 adb screencap 輪詢預覽（約 1–3 fps，非 gRPC 串流級）：
+// 第二頁嵌入採 adb screencap 輪詢預覽（v0.2.1 縮圖 JPEG＋序號快取，非 gRPC 串流級）：
 // 官方 EmulatorController gRPC（-qt-hide-window -grpc）需 tonic+prost+protoc 建置，
 // 且串流行為無法在開發環境驗證，風險高；待後續專版再評估，介面與 README 誠實標示。
 // 底層呼叫 Google 官方 Android Emulator / SDK 工具，不內含、不轉散布 SDK 元件：
@@ -1041,7 +1041,7 @@ async fn install_apk(path: String) -> Result<String, String> {
 
 fn base64_encode(data: &[u8]) -> String {
     const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::new();
+    let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
     for chunk in data.chunks(3) {
         let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
         out.push(TABLE[(b[0] >> 2) as usize] as char);
@@ -1155,6 +1155,37 @@ fn serial_of(name: &str) -> Result<String, String> {
     }
 }
 
+// 預覽序號快取：running_map 每查一次要 spawn 兩次 adb（devices＋emu avd name），
+// 逐幀查詢是 0.7 fps 的主因之一。快取 30 秒，擷取失敗即失效重查。
+static SERIAL_CACHE: std::sync::Mutex<Option<HashMap<String, (String, Instant)>>> =
+    std::sync::Mutex::new(None);
+
+fn serial_of_cached(name: &str) -> Result<String, String> {
+    if let Ok(mut guard) = SERIAL_CACHE.lock() {
+        let cache = guard.get_or_insert_with(HashMap::new);
+        if let Some((serial, at)) = cache.get(name) {
+            if at.elapsed() < Duration::from_secs(30) {
+                return Ok(serial.clone());
+            }
+        }
+    }
+    let serial = serial_of(name)?;
+    if let Ok(mut guard) = SERIAL_CACHE.lock() {
+        guard
+            .get_or_insert_with(HashMap::new)
+            .insert(name.to_string(), (serial.clone(), Instant::now()));
+    }
+    Ok(serial)
+}
+
+fn invalidate_serial_cache(name: &str) {
+    if let Ok(mut guard) = SERIAL_CACHE.lock() {
+        if let Some(cache) = guard.as_mut() {
+            cache.remove(name);
+        }
+    }
+}
+
 fn screen_size(serial: &str) -> Result<(u32, u32), String> {
     let out = run_cmd_timeout(&adb_exe().to_string_lossy(), &["-s", serial, "shell", "wm", "size"], 15)?;
     // 格式：Physical size: 1080x2400（可能另有 Override size，取最後一行）
@@ -1183,23 +1214,56 @@ struct PreviewFrame {
     height: u32,
 }
 
-/// 預覽級畫面：adb exec-out screencap 單幀 PNG。前端輪詢，實際約 1–3 fps，
-/// 延遲約 0.3–1 秒；不是 gRPC 串流，介面與 README 均誠實標示。
+/// 預覽級畫面（v0.2.1 最佳化）：adb exec-out screencap 單幀 PNG，
+/// 後端縮圖轉 JPEG 再回前端，base64 體積大降；序號走快取免逐幀查 adb。
+/// quality="smooth"（預設）寬 540／JPEG 65；"clear" 寬 1080／JPEG 80。
+/// 仍非 gRPC 串流，介面與 README 誠實標示實際 fps。
+/// 擷取端評估：screencap 原始 RGBA（不加 -p）省 guest 端 PNG 編碼，
+/// 但傳輸量約 10MB/幀（1080×2400×4）且表頭格式隨版本變，未實機驗證前不採用。
 #[tauri::command]
-async fn preview_frame(name: String) -> Result<PreviewFrame, String> {
+async fn preview_frame(name: String, quality: Option<String>) -> Result<PreviewFrame, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let serial = serial_of(&name)?;
-        let data = run_cmd_binary(
+        let serial = serial_of_cached(&name)?;
+        let data = match run_cmd_binary(
             &adb_exe().to_string_lossy(),
             &["-s", &serial, "exec-out", "screencap", "-p"],
             20,
-        )?;
+        ) {
+            Ok(d) => d,
+            Err(e) => {
+                invalidate_serial_cache(&name);
+                return Err(e);
+            }
+        };
         if data.len() < 24 || data[0..4] != [0x89, b'P', b'N', b'G'] {
+            invalidate_serial_cache(&name);
             return Err("預覽畫面取得失敗（實例可能還在開機），稍後自動重試。".to_string());
         }
         // PNG IHDR：寬高在 bytes 16..24（big-endian）
         let width = u32::from_be_bytes([data[16], data[17], data[18], data[19]]);
         let height = u32::from_be_bytes([data[20], data[21], data[22], data[23]]);
+        let (max_w, jpeg_q): (u32, u8) = match quality.as_deref() {
+            Some("clear") => (1080, 80),
+            _ => (540, 65),
+        };
+        // 縮圖轉 JPEG；解碼/編碼失敗時退回原始 PNG，不假裝成功也不中斷預覽。
+        if width > max_w {
+            if let Ok(img) = image::load_from_memory(&data) {
+                let target_h = ((height as u64 * max_w as u64) / width as u64).max(1) as u32;
+                let thumb = img.thumbnail(max_w, target_h);
+                let mut buf: Vec<u8> = Vec::new();
+                let encoder =
+                    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, jpeg_q);
+                use image::ImageEncoder as _;
+                if encoder.encode_image(&thumb.to_rgb8()).is_ok() && !buf.is_empty() {
+                    return Ok(PreviewFrame {
+                        data_url: format!("data:image/jpeg;base64,{}", base64_encode(&buf)),
+                        width,
+                        height,
+                    });
+                }
+            }
+        }
         Ok(PreviewFrame {
             data_url: format!("data:image/png;base64,{}", base64_encode(&data)),
             width,

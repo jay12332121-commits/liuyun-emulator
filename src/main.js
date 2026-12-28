@@ -300,11 +300,11 @@ $("btnRefreshEnv").addEventListener("click", async () => {
   }
 });
 
-// ---------- 第二頁：畫面嵌入預覽（adb 輪詢，預覽級 1–3 fps）＋鍵鼠映射 ----------
+// ---------- 第二頁：畫面嵌入預覽（adb 輪詢，預覽級，v0.2.1 管線化＋縮圖）＋鍵鼠映射 ----------
 
 let previewName = "";
-let previewTimer = null;
-let previewBusy = false;
+let previewTimer = null; // 非 null 表示預覽迴圈啟動中（管線化，擷取完成立即下一幀）
+let previewGen = 0; // 世代號：切換/停止時讓舊迴圈自行結束
 let previewFrames = 0;
 let previewFpsAt = Date.now();
 
@@ -364,30 +364,36 @@ function setPreviewChip(text, ok) {
   chip.className = "chip " + (ok ? "chip-ok" : "chip-unknown");
 }
 
-async function previewTick() {
-  if (previewBusy || !previewName) return;
-  previewBusy = true;
-  try {
-    const frame = await invoke("preview_frame", { name: previewName });
-    const img = $("previewImg");
-    img.src = frame.data_url;
-    img.hidden = false;
-    $("previewEmpty").hidden = true;
-    setPreviewChip(`預覽中：${previewName}（${frame.width}×${frame.height}）`, true);
-    previewFrames += 1;
-    const now = Date.now();
-    if (now - previewFpsAt >= 3000) {
-      const fps = (previewFrames * 1000 / (now - previewFpsAt)).toFixed(1);
-      $("previewFps").textContent = `約 ${fps} fps（預覽級）`;
-      previewFrames = 0;
-      previewFpsAt = now;
+// 管線化迴圈（v0.2.1）：擷取完成立即請求下一幀，不等固定 interval；
+// 顯示與擷取重疊，fps 統計維持真實幀數。錯誤時退避 800ms 再試。
+async function previewLoop(gen) {
+  while (gen === previewGen && previewName) {
+    try {
+      const frame = await invoke("preview_frame", {
+        name: previewName,
+        quality: $("previewQuality").value,
+      });
+      if (gen !== previewGen) return;
+      const img = $("previewImg");
+      img.src = frame.data_url;
+      img.hidden = false;
+      $("previewEmpty").hidden = true;
+      setPreviewChip(`預覽中：${previewName}（${frame.width}×${frame.height}）`, true);
+      previewFrames += 1;
+      const now = Date.now();
+      if (now - previewFpsAt >= 3000) {
+        const fps = (previewFrames * 1000 / (now - previewFpsAt)).toFixed(1);
+        $("previewFps").textContent = `約 ${fps} fps（預覽級）`;
+        previewFrames = 0;
+        previewFpsAt = now;
+      }
+      renderMarkers();
+    } catch (e) {
+      if (gen !== previewGen) return;
+      setPreviewChip("預覽等待中：" + previewName, false);
+      $("previewFps").textContent = String(e);
+      await new Promise((r) => setTimeout(r, 800));
     }
-    renderMarkers();
-  } catch (e) {
-    setPreviewChip("預覽等待中：" + previewName, false);
-    $("previewFps").textContent = String(e);
-  } finally {
-    previewBusy = false;
   }
 }
 
@@ -398,16 +404,15 @@ function showPreview(name) {
   $("btnPreviewToggle").textContent = "停止預覽";
   previewFrames = 0;
   previewFpsAt = Date.now();
-  if (previewTimer) clearInterval(previewTimer);
-  previewTick();
-  // 輪詢間隔 600ms；單幀擷取本身約 0.3–1 秒，實際約 1–3 fps。
-  previewTimer = setInterval(previewTick, 600);
+  previewGen += 1;
+  previewTimer = true;
+  previewLoop(previewGen);
   $("embedCard").scrollIntoView({ behavior: "smooth", block: "start" });
 }
 
 function stopPreview() {
   previewName = "";
-  if (previewTimer) clearInterval(previewTimer);
+  previewGen += 1;
   previewTimer = null;
   $("btnPreviewToggle").textContent = "顯示預覽";
   setPreviewChip("預覽未啟動", false);
@@ -471,7 +476,6 @@ $("previewBox").addEventListener("pointerup", async (event) => {
         x2Ratio: end.x, y2Ratio: end.y, durationMs: dur,
       });
     }
-    previewTick();
   } catch (e) {
     logMsg("觸控轉發失敗：" + e);
   }
@@ -668,7 +672,6 @@ $("previewBox").addEventListener("keydown", async (event) => {
     } else if (mapping.action === "keyevent") {
       await invoke("send_keyevent", { name: previewName, code: mapping.code });
     }
-    previewTick();
   } catch (e) {
     logMsg("鍵盤映射轉發失敗：" + e);
   }

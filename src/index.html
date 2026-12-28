@@ -12,7 +12,7 @@
     <svg class="brand-icon" viewBox="0 0 48 48" aria-hidden="true"><rect x="2" y="2" width="44" height="44" rx="10" fill="#0a2a54"/><ellipse cx="19" cy="27" rx="9" ry="7" fill="#38bdf8"/><ellipse cx="28" cy="22" rx="9" ry="9" fill="#7dd3fc"/><rect x="14" y="26" width="20" height="8" fill="#7dd3fc"/><polygon points="21,21 21,31 30,26" fill="#ffffff"/></svg>
     <div>
       <h1>流雲模擬器</h1>
-      <p class="subtitle">Windows 版 · 實例管理＋畫面嵌入＋鍵鼠映射 v0.2.0</p>
+      <p class="subtitle">Windows 版 · 實例管理＋畫面嵌入＋鍵鼠映射 v0.2.1</p>
     </div>
   </div>
   <div class="env-chips" id="envChips">
@@ -114,7 +114,7 @@
       <h2>畫面嵌入與鍵鼠映射</h2>
       <span class="chip chip-unknown" id="previewChip">預覽未啟動</span>
     </div>
-    <p>嵌入模式啟動的實例不開官方視窗，畫面顯示在這裡。<b>預覽級</b>：adb 截圖輪詢約 1–3 fps、延遲約 0.3–1 秒，不是即時串流；點擊/拖曳與鍵盤映射經 adb 轉發。需要流暢操作請用一般啟動的官方視窗。</p>
+    <p>嵌入模式啟動的實例不開官方視窗，畫面顯示在這裡。<b>預覽級</b>：adb 截圖輪詢，實際 fps 見下方顯示（流暢檔較快），不是即時串流；點擊/拖曳與鍵盤映射經 adb 轉發。需要流暢操作請用一般啟動的官方視窗。</p>
     <div class="embed-layout">
       <div class="preview-box" id="previewBox" tabindex="0" aria-label="模擬器預覽畫面，點擊後可用鍵盤映射">
         <img id="previewImg" alt="模擬器畫面預覽" draggable="false" hidden>
@@ -129,6 +129,12 @@
           <button class="btn btn-primary btn-sm" id="btnPreviewToggle" type="button">顯示預覽</button>
           <span class="hint" id="previewFps"></span>
         </div>
+        <label>預覽畫質
+          <select id="previewQuality">
+            <option value="smooth" selected>流暢（寬 540，較快）</option>
+            <option value="clear">清晰（寬 1080，較慢）</option>
+          </select>
+        </label>
         <label>映射 Profile
           <select id="profileSelect"></select>
         </label>
@@ -183,7 +189,7 @@
   </section>
 
   <footer class="foot">
-    底層引擎：Google 官方 Android Emulator。google_apis 映像無 Google Play 商店與 Play 認證；高幀遊戲效能以官方引擎為上限。畫面嵌入為預覽級（1–3 fps），巨集、快照、gRPC 串流嵌入列後續。
+    底層引擎：Google 官方 Android Emulator。google_apis 映像無 Google Play 商店與 Play 認證；高幀遊戲效能以官方引擎為上限。畫面嵌入為預覽級（實際 fps 以介面顯示為準），巨集、快照、gRPC 串流嵌入列後續。
   </footer>
 </main>
 <script src="main.js"></script>
