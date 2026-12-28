@@ -798,6 +798,7 @@ fn create_instance_inner(req: CreateReq) -> Result<String, String> {
             ("hw.cpu.ncore", req.cores.to_string()),
             ("hw.gpu.enabled", "yes".to_string()),
             ("hw.gpu.mode", "auto".to_string()),
+            ("hw.keyboard", "yes".to_string()),
             ("fastboot.forceColdBoot", "no".to_string()),
         ],
     ) {
@@ -828,6 +829,8 @@ fn start_instance_inner(name: String) -> Result<String, String> {
     if running_map().contains_key(&name) {
         return Err(format!("實例 {} 已在執行中，不重複啟動。", name));
     }
+    // 舊實例補上實體鍵盤支援（hw.keyboard），啟動前寫入設定。
+    let _ = patch_config(&avd_dir_path(&name), &[("hw.keyboard", "yes".to_string())]);
     // 啟動輸出寫入 log 檔，立即閃退時能回報真正原因，不假成功。
     let log_dir = app_root().join("logs");
     let _ = fs::create_dir_all(&log_dir);
