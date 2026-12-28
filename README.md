@@ -1,4 +1,4 @@
-# 流雲模擬器 Windows 版 — 實例管理＋畫面嵌入＋鍵鼠映射 v0.2.1
+# 流雲模擬器 Windows 版 — 實例管理＋畫面嵌入＋鍵鼠映射 v0.3.0
 
 Tauri 2 外殼（Rust＋Web 前端）＋ Google 官方 Android Emulator 引擎。
 不自研虛擬化、不使用雷電等第三方模擬器的程式碼與素材。
@@ -12,22 +12,21 @@ Tauri 2 外殼（Rust＋Web 前端）＋ Google 官方 Android Emulator 引擎�
 - 已有 Android Studio SDK 時自動沿用，不重複下載。
 
 ## 第二頁功能（v0.2.0）
-- 畫面嵌入（**預覽級**）：實例「嵌入啟動」以 `-no-window` 啟動不開官方視窗，主視窗內以 adb screencap 輪詢顯示畫面，介面即時顯示實際 fps。滑鼠短按=點按、拖曳=滑動，經 adb input 轉發；座標以比例換算，換解析度不失效。已執行實例也可「顯示預覽」附掛觀看。
+- 畫面嵌入（**v0.3.0 gRPC 串流級**）：實例「嵌入啟動」以 `-qt-hide-window -grpc <動態 port>` 啟動不開官方視窗，主視窗訂閱官方 EmulatorController `streamScreenshot`（RGBA8888、伺服器端縮放寬 540/1080，官方 proto 無 JPEG 格式），後端翻正轉 JPEG 以 Tauri event 推前端，背壓上限約 30 fps 只留最新幀，介面即時顯示實際 fps 與串流/fallback 狀態。滑鼠短按=點按、拖曳=滑動、鍵盤映射經 gRPC `sendTouch`/`sendKey` 轉發；座標以比例換算。串流失敗（重連逾限）或非嵌入啟動的實例自動改 adb screencap 輪詢 fallback 並標示，輸入轉發同步 fallback adb input 並提示。已執行實例也可「顯示預覽」附掛觀看（一般啟動者走 adb fallback）。
 - v0.2.1 預覽效能最佳化（v0.2.0 實機回報 0.7 fps 後）：①序號快取——原逐幀重跑 adb devices＋emu avd name 查序號，改快取 30 秒、擷取失敗失效；②後端縮圖轉 JPEG（image crate，僅 png/jpeg 特性）——流暢檔寬 540／品質 65（預設）、清晰檔寬 1080／品質 80，介面可切換，base64 體積由全解析度 PNG 大降；③前端管線化——擷取完成立即下一幀，不等固定 600ms 間隔，錯誤退避 800ms。預期明顯高於 0.7 fps，但瓶頸仍含 guest 端 screencap PNG 編碼與 adb 程序啟動，**不承諾串流級幀率**，以實機 fps 顯示為準。
 - 擷取端評估：screencap 原始 RGBA（不加 -p）可省 guest 端 PNG 編碼，但傳輸量約 10MB/幀（1080×2400×4）且表頭格式隨 Android 版本變，未實機驗證前不採用；Android screencap 無 JPEG 輸出選項，不假設存在。
-- 為何不用 gRPC 串流：官方 EmulatorController gRPC（`-qt-hide-window -grpc`，streamScreenshot/sendTouch/sendKey）需 tonic+prost 建置期編譯 .proto（需 protoc），且串流行為無法在開發環境驗證，GitHub Actions 建置風險高；本版先以預覽級交付，串流級列後續專版評估。workflow 不需修改。
+- gRPC 建置方式（v0.3.0）：tonic 0.12＋prost 0.13＋tonic-build，build.rs 以 protoc-bin-vendored 編譯精簡版 `src-tauri/proto/emulator_controller.proto`（只含 streamScreenshot/sendTouch/sendKey 與相關 message，欄位編號與官方一致，Apache-2.0 來源註明於檔頭），workflow 不需修改。明確指定 -grpc port 時 loopback 免 JWT 驗證（官方行為），僅綁本機。
 - 鍵鼠映射：Profile 可新增/切換，存 `%LOCALAPPDATA%\LiuyunEmulator\keymap-profiles.json`；映射型別：按鍵→座標點按（點預覽定座標、比例儲存、畫面標記顯示）、方向滑動（WASD 預設）、Android keyevent（返回/Home/Enter/刪除/空白/最近應用）。預覽取得焦點時生效。
 - 多開克隆：停止狀態實例可克隆（複製 AVD 目錄、改名、跳過鎖定檔與快照，首次冷開機）；執行中拒絕克隆防資料損壞。
 - 實體鍵盤：hw.keyboard=yes（v0.1.2 已驗證打字可用）。
 
 ## 誠實限制
 - google_apis 映像無 Google Play 商店、無 Play 認證；高幀遊戲效能以官方引擎為上限，不承諾取代雷電玩重度手遊。
-- 畫面嵌入是預覽級不是串流級：v0.2.0 實機 0.7 fps，v0.2.1 最佳化後待實機驗證，不適合即時遊戲操作，流暢操作請用一般啟動的官方視窗；映射在預覽模式有 adb 轉發延遲。
-- 巨集、快照、gRPC 串流嵌入列後續，未實作前不放假按鈕。
-- gRPC 串流級後續專版方案（未實作）：啟動改 `-qt-hide-window -grpc <port>`，Rust 端 tonic＋prost＋tonic-build，build.rs 以 vendored protoc（protoc-bin-vendored crate，免改 workflow 裝 protoc）編譯精簡版 emulator_controller.proto（Apache-2.0，註明來源）；streamScreenshot 訂閱幀流、sendTouch/sendKey 轉發輸入。風險：proto 與引擎版本相容、串流背壓與斷線重連、建置時間增加，皆需實機驗證；workflow 最小修改為零（vendored protoc）或加一步安裝 protoc。專版立項時再做，不與預覽級混版。
+- 畫面嵌入 v0.3.0 改 gRPC 串流：v0.2.0/v0.2.1 adb 輪詢實機 0.7 fps（瓶頸為 guest 端 screencap PNG 編碼），串流版實際 fps 待實機驗證，以介面顯示為準；串流失敗自動 adb fallback（幀率低但畫面不中斷）。RGBA 幀官方註明 bottom-up，後端已翻正，若實機畫面上下顛倒請截圖回報。
+- 巨集、快照列後續，未實作前不放假按鈕。
 - 雙引擎規劃（總經理 2026-12-28 決定先用官方引擎、後續可加）：引擎抽象層（建立/啟動/停止/裝 APK/截圖統一介面），實例建立時選引擎；第二引擎候選 BlissOS＋QEMU（Windows 可行性與效能待實驗驗證），Waydroid/redroid 僅 Linux 不列 Windows 第二引擎。未實作前不放假選項。
 - 安裝包未簽名，Windows SmartScreen 會跳警告，需手動「其他資訊 → 仍要執行」；正式簽名憑證另行決定。
-- 本專案在 Linux 環境撰寫；v0.1.0–v0.1.2 已於 2026-12-28 GitHub Windows 建置成功並實機驗證（元件下載、WHPX 加速綠燈、建實例、啟動、實體鍵盤可用）。v0.2.0 已實機安裝，嵌入預覽回報 0.7 fps；v0.2.1 效能最佳化尚未建置/實機驗證（image crate 新增相依，首次建置時間會增加），建置失敗請把 Actions 紅色步驟截圖回報修正。
+- 本專案在 Linux 環境撰寫；v0.1.0–v0.1.2 已於 2026-12-28 GitHub Windows 建置成功並實機驗證（元件下載、WHPX 加速綠燈、建實例、啟動、實體鍵盤可用）。v0.2.0/v0.2.1 嵌入預覽實機 0.7 fps；v0.3.0 gRPC 串流版尚未建置/實機驗證（tonic/prost 新增相依，首次建置時間會增加），建置失敗請把 Actions 紅色步驟截圖回報修正。
 
 ## v0.1.1 穩定化清單（2026-12-28）
 - 首次下載：失敗自動重試 3 次、已就緒元件跳過不重下、半成品（損壞 JRE/cmdline-tools）偵測重裝、完成後逐項驗證不假成功、磁碟空間提示、錯誤訊息繁體中文並提示網址可能更新。
@@ -58,7 +57,7 @@ Windows 10 1803+/Windows 11、BIOS 開 VT-x/SVM、建議 16GB RAM、SSD 預留 1
 
 ## 檔案結構
 - `src/` 前端（index.html、styles.css、main.js，繁體中文介面）
-- `src-tauri/` Rust 後端（src/lib.rs 全部指令邏輯）、tauri.conf.json、capabilities、icons（自製流雲圖示）
+- `src-tauri/` Rust 後端（src/lib.rs 全部指令邏輯）、proto/emulator_controller.proto（精簡版，Apache-2.0）、tauri.conf.json、capabilities、icons（自製流雲圖示）
 - `.github/workflows/build-windows.yml` Windows 建置 workflow（短版）
 - `package.json` Tauri CLI
 

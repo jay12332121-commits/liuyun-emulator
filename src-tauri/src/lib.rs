@@ -1,7 +1,7 @@
-// 流雲模擬器 Windows 版 — 第一頁實例管理＋第二頁畫面嵌入（預覽級）/鍵鼠映射/克隆
-// 第二頁嵌入採 adb screencap 輪詢預覽（v0.2.1 縮圖 JPEG＋序號快取，非 gRPC 串流級）：
-// 官方 EmulatorController gRPC（-qt-hide-window -grpc）需 tonic+prost+protoc 建置，
-// 且串流行為無法在開發環境驗證，風險高；待後續專版再評估，介面與 README 誠實標示。
+// 流雲模擬器 Windows 版 — 第一頁實例管理＋第二頁畫面嵌入/鍵鼠映射/克隆
+// v0.3.0 嵌入改官方 gRPC 串流（-qt-hide-window -grpc，streamScreenshot RGBA8888
+// 伺服器端縮放，後端轉 JPEG 推前端）；adb screencap 輪詢保留作 fallback
+// （非嵌入啟動的實例、串流失敗時），介面誠實標示串流級/fallback 與實際 fps。
 // 底層呼叫 Google 官方 Android Emulator / SDK 工具，不內含、不轉散布 SDK 元件：
 // 首次啟動經使用者同意授權後，才從 Google 官方下載。
 // 注意：本程式碼在 Linux 環境撰寫，未經 Windows 編譯驗證（見 README）。
@@ -12,7 +12,15 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use tauri::{AppHandle, Emitter};
+
+// 官方 EmulatorController gRPC client（精簡 proto，見 proto/emulator_controller.proto）
+pub mod emu {
+    tonic::include_proto!("android.emulation.control");
+}
+use emu::emulator_controller_client::EmulatorControllerClient;
 
 const CMDLINE_TOOLS_URL: &str =
     "https://dl.google.com/android/repository/commandlinetools-win-11076708_latest.zip";
@@ -822,6 +830,316 @@ async fn create_instance(req: CreateReq) -> Result<String, String> {
         .map_err(|e| e.to_string())?
 }
 
+// ---------- gRPC 串流嵌入（v0.3.0） ----------
+
+// 嵌入啟動實例的 gRPC port（一般啟動不記錄，預覽走 adb fallback）。
+static GRPC_PORTS: std::sync::Mutex<Option<HashMap<String, u16>>> =
+    std::sync::Mutex::new(None);
+// 已連線 client 快取（channel clone 便宜，輸入轉發免逐次重連）。
+static GRPC_CLIENTS: std::sync::Mutex<
+    Option<HashMap<String, EmulatorControllerClient<tonic::transport::Channel>>>,
+> = std::sync::Mutex::new(None);
+
+struct StreamCtl {
+    name: String,
+    stop: Arc<AtomicBool>,
+}
+static PREVIEW_STREAM: std::sync::Mutex<Option<StreamCtl>> = std::sync::Mutex::new(None);
+
+fn grpc_port_of(name: &str) -> Option<u16> {
+    if let Ok(guard) = GRPC_PORTS.lock() {
+        if let Some(map) = guard.as_ref() {
+            return map.get(name).copied();
+        }
+    }
+    None
+}
+
+fn set_grpc_port(name: &str, port: Option<u16>) {
+    if let Ok(mut guard) = GRPC_PORTS.lock() {
+        let map = guard.get_or_insert_with(HashMap::new);
+        match port {
+            Some(p) => {
+                map.insert(name.to_string(), p);
+            }
+            None => {
+                map.remove(name);
+            }
+        }
+    }
+    if port.is_none() {
+        if let Ok(mut guard) = GRPC_CLIENTS.lock() {
+            if let Some(map) = guard.as_mut() {
+                map.remove(name);
+            }
+        }
+    }
+}
+
+/// 挑一個空閒的本機 port 給 -grpc（綁定後立即釋放，競態機率低；
+/// 若被占用模擬器啟動 log 會顯示，串流連不上會自動 fallback adb 預覽）。
+fn pick_free_port() -> Option<u16> {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").ok()?;
+    let port = listener.local_addr().ok()?.port();
+    drop(listener);
+    Some(port)
+}
+
+fn stop_preview_stream_inner() {
+    if let Ok(mut guard) = PREVIEW_STREAM.lock() {
+        if let Some(ctl) = guard.take() {
+            ctl.stop.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+fn stop_stream_if(name: &str) {
+    if let Ok(mut guard) = PREVIEW_STREAM.lock() {
+        let matches = match guard.as_ref() {
+            Some(ctl) => ctl.name == name,
+            None => false,
+        };
+        if matches {
+            if let Some(ctl) = guard.take() {
+                ctl.stop.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+}
+
+async fn grpc_client(
+    name: &str,
+) -> Result<EmulatorControllerClient<tonic::transport::Channel>, String> {
+    if let Ok(guard) = GRPC_CLIENTS.lock() {
+        if let Some(map) = guard.as_ref() {
+            if let Some(client) = map.get(name) {
+                return Ok(client.clone());
+            }
+        }
+    }
+    let port = grpc_port_of(name)
+        .ok_or_else(|| format!("實例 {} 不是嵌入啟動（無 gRPC 通道）。", name))?;
+    let endpoint = tonic::transport::Endpoint::from_shared(format!("http://127.0.0.1:{}", port))
+        .map_err(|e| format!("gRPC 位址錯誤：{}", e))?
+        .connect_timeout(Duration::from_secs(3));
+    let channel = endpoint
+        .connect()
+        .await
+        .map_err(|e| format!("gRPC 連線失敗（port {}）：{}", port, e))?;
+    // clear 檔 1080 寬 RGBA 單幀可達 10MB，預設 4MB 上限不夠，放寬到 32MB。
+    let client = EmulatorControllerClient::new(channel).max_decoding_message_size(32 * 1024 * 1024);
+    if let Ok(mut guard) = GRPC_CLIENTS.lock() {
+        guard
+            .get_or_insert_with(HashMap::new)
+            .insert(name.to_string(), client.clone());
+    }
+    Ok(client)
+}
+
+fn invalidate_grpc_client(name: &str) {
+    if let Ok(mut guard) = GRPC_CLIENTS.lock() {
+        if let Some(map) = guard.as_mut() {
+            map.remove(name);
+        }
+    }
+}
+
+/// 裝置解析度：先讀 AVD config.ini（免 adb），讀不到回 None 交 fallback 處理。
+fn device_size_from_config(name: &str) -> Option<(u32, u32)> {
+    let cfg = parse_ini(&avd_dir_path(name).join("config.ini"));
+    let w: u32 = cfg.get("hw.lcd.width")?.trim().parse().ok()?;
+    let h: u32 = cfg.get("hw.lcd.height")?.trim().parse().ok()?;
+    if w == 0 || h == 0 {
+        return None;
+    }
+    Some((w, h))
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct StreamFrame {
+    name: String,
+    data_url: String,
+    width: u32,
+    height: u32,
+    seq: u32,
+}
+
+#[derive(Serialize, Clone)]
+struct StreamStatus {
+    name: String,
+    state: String,
+    message: String,
+}
+
+/// RGBA8888（官方註明 bottom-up）翻正後轉 JPEG；失敗回 None 丟棄該幀。
+fn encode_rgba_jpeg(data: &[u8], width: u32, height: u32, quality: u8) -> Option<Vec<u8>> {
+    let expected = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+    if data.len() < expected {
+        return None;
+    }
+    let img = image::RgbaImage::from_raw(width, height, data[..expected].to_vec())?;
+    let flipped = image::imageops::flip_vertical(&img);
+    let rgb = image::DynamicImage::ImageRgba8(flipped).to_rgb8();
+    let mut buf: Vec<u8> = Vec::new();
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, quality);
+    encoder.encode_image(&rgb).ok()?;
+    if buf.is_empty() {
+        return None;
+    }
+    Some(buf)
+}
+
+/// 啟動 gRPC 串流預覽：幀以 Tauri event "preview-frame" 推前端，
+/// 狀態以 "preview-stream-status" 通知（connecting/streaming/error）。
+/// 背壓：最多約 30 fps 推前端，多餘幀讀掉丟棄只留最新畫面。
+/// 斷線自動重連（開機期 gRPC 未就緒也靠此等待），連續失敗逾限回報 error，
+/// 前端收到 error 自動切 adb 輪詢 fallback。
+#[tauri::command]
+async fn start_preview_stream(
+    app: AppHandle,
+    name: String,
+    quality: Option<String>,
+) -> Result<String, String> {
+    let port = grpc_port_of(&name).ok_or_else(|| {
+        format!(
+            "實例 {} 不是嵌入啟動（無 gRPC 通道），改用 adb 預覽。",
+            name
+        )
+    })?;
+    stop_preview_stream_inner();
+    let stop = Arc::new(AtomicBool::new(false));
+    if let Ok(mut guard) = PREVIEW_STREAM.lock() {
+        *guard = Some(StreamCtl {
+            name: name.clone(),
+            stop: stop.clone(),
+        });
+    }
+    let (target_w, jpeg_q): (u32, u8) = match quality.as_deref() {
+        Some("clear") => (1080, 80),
+        _ => (540, 65),
+    };
+    let task_name = name.clone();
+    tauri::async_runtime::spawn(async move {
+        let emit_status = |state: &str, message: String| {
+            let _ = app.emit(
+                "preview-stream-status",
+                StreamStatus {
+                    name: task_name.clone(),
+                    state: state.to_string(),
+                    message,
+                },
+            );
+        };
+        emit_status("connecting", format!("gRPC 串流連線中（port {}）…", port));
+        // 開機期允許較長等待；成功串流過之後斷線只重連有限次。
+        let mut failures: u32 = 0;
+        let mut ever_streamed = false;
+        loop {
+            if stop.load(Ordering::SeqCst) {
+                return;
+            }
+            let attempt: Result<(), String> = async {
+                let mut client = grpc_client(&task_name).await?;
+                let request = emu::ImageFormat {
+                    format: emu::image_format::ImgFormat::Rgba8888 as i32,
+                    rotation: None,
+                    width: target_w,
+                    height: 0,
+                    display: 0,
+                };
+                let mut stream = client
+                    .stream_screenshot(tonic::Request::new(request))
+                    .await
+                    .map_err(|e| format!("streamScreenshot 失敗：{}", e))?
+                    .into_inner();
+                let mut last_emit = Instant::now()
+                    .checked_sub(Duration::from_millis(100))
+                    .unwrap_or_else(Instant::now);
+                loop {
+                    if stop.load(Ordering::SeqCst) {
+                        return Ok(());
+                    }
+                    let next = tokio::time::timeout(Duration::from_secs(10), stream.message())
+                        .await
+                        .map_err(|_| "串流逾時（10 秒無幀）".to_string())?
+                        .map_err(|e| format!("串流中斷：{}", e))?;
+                    let frame = match next {
+                        Some(f) => f,
+                        None => return Err("串流已結束（實例可能已停止）".to_string()),
+                    };
+                    if frame.image.is_empty() {
+                        // 顯示未啟用時官方送空幀等待，不算錯誤。
+                        continue;
+                    }
+                    if !ever_streamed {
+                        ever_streamed = true;
+                        emit_status("streaming", "gRPC 串流中".to_string());
+                    }
+                    // 背壓：推前端上限約 30 fps，間隔內的幀丟棄。
+                    if last_emit.elapsed() < Duration::from_millis(33) {
+                        continue;
+                    }
+                    let (fw, fh) = match frame.format.as_ref() {
+                        Some(f) if f.width > 0 && f.height > 0 => (f.width, f.height),
+                        _ => (frame.width, frame.height),
+                    };
+                    if fw == 0 || fh == 0 {
+                        continue;
+                    }
+                    let jpeg = match encode_rgba_jpeg(&frame.image, fw, fh, jpeg_q) {
+                        Some(j) => j,
+                        None => continue,
+                    };
+                    last_emit = Instant::now();
+                    let _ = app.emit(
+                        "preview-frame",
+                        StreamFrame {
+                            name: task_name.clone(),
+                            data_url: format!(
+                                "data:image/jpeg;base64,{}",
+                                base64_encode(&jpeg)
+                            ),
+                            width: fw,
+                            height: fh,
+                            seq: frame.seq,
+                        },
+                    );
+                }
+            }
+            .await;
+            if stop.load(Ordering::SeqCst) {
+                return;
+            }
+            if let Err(e) = attempt {
+                invalidate_grpc_client(&task_name);
+                failures += 1;
+                let limit = if ever_streamed { 10 } else { 90 };
+                if failures >= limit {
+                    emit_status(
+                        "error",
+                        format!("gRPC 串流失敗（{}），改用 adb 預覽 fallback。", e),
+                    );
+                    stop_stream_if(&task_name);
+                    return;
+                }
+                emit_status(
+                    "connecting",
+                    format!("gRPC 串流重連中（第 {} 次）：{}", failures, e),
+                );
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        }
+    });
+    Ok(format!("實例 {} gRPC 串流預覽啟動中。", name))
+}
+
+#[tauri::command]
+async fn stop_preview_stream() -> Result<(), String> {
+    stop_preview_stream_inner();
+    Ok(())
+}
+
 fn start_instance_inner(name: String, embedded: bool) -> Result<String, String> {
     if !emulator_exe().exists() {
         return Err("尚未安裝模擬器引擎，請先完成首次安裝。".to_string());
@@ -842,9 +1160,16 @@ fn start_instance_inner(name: String, embedded: bool) -> Result<String, String> 
     let mut cmd = base_command(&emulator_exe().to_string_lossy());
     // 不強制 -accel on：加速未就緒時讓官方引擎自行降級並在訊息中警告。
     cmd.args(["-avd", &name, "-no-boot-anim"]);
+    let mut grpc_port: Option<u16> = None;
     if embedded {
-        // 嵌入模式：不開官方視窗，畫面由主視窗 adb 預覽顯示（預覽級幀率）。
-        cmd.args(["-no-window", "-gpu", "host"]);
+        // 嵌入模式（v0.3.0）：-qt-hide-window 隱藏官方視窗但保留顯示管線
+        // （-no-window 會讓 streamScreenshot 只送空幀），-grpc 開串流通道。
+        // 明確指定 port 時 loopback 免 JWT 驗證（官方行為）。
+        grpc_port = pick_free_port();
+        cmd.args(["-qt-hide-window", "-gpu", "host"]);
+        if let Some(port) = grpc_port {
+            cmd.args(["-grpc", &port.to_string()]);
+        }
     }
     match log_file {
         Some(f) => {
@@ -864,6 +1189,7 @@ fn start_instance_inner(name: String, embedded: bool) -> Result<String, String> 
         std::thread::sleep(Duration::from_millis(500));
         match child.try_wait() {
             Ok(Some(status)) => {
+                set_grpc_port(&name, None);
                 let tail = fs::read_to_string(&log_path)
                     .map(|t| tail_text(&t, 800))
                     .unwrap_or_default();
@@ -876,6 +1202,8 @@ fn start_instance_inner(name: String, embedded: bool) -> Result<String, String> 
             Err(_) => break,
         }
     }
+    // 記錄 gRPC port 供串流/輸入轉發；一般啟動清除舊記錄。
+    set_grpc_port(&name, grpc_port);
     let (_, accel_ok) = accel_status();
     if accel_ok {
         Ok(format!("實例 {} 啟動中，開機約需 30–90 秒。", name))
@@ -897,6 +1225,9 @@ async fn start_instance(name: String, embedded: Option<bool>) -> Result<String, 
 
 /// 停止實例並等程序真的結束；回傳是否已確認停止。
 fn stop_instance_inner(name: &str) -> Result<String, String> {
+    // 先停串流與清 gRPC 記錄，避免串流重連迴圈對已停止實例空轉。
+    stop_stream_if(name);
+    set_grpc_port(name, None);
     let running = running_map();
     let serial = match running.get(name) {
         Some(s) if !s.is_empty() => s.clone(),
@@ -1273,15 +1604,136 @@ async fn preview_frame(name: String, quality: Option<String>) -> Result<PreviewF
     .map_err(|e| e.to_string())?
 }
 
+// 輸入轉發（v0.3.0）：嵌入實例優先 gRPC sendTouch/sendKey（低延遲），
+// 失敗或非嵌入實例 fallback adb input；回傳實際通道 "grpc"/"adb" 供介面標示。
+
+fn touch_event(x: i32, y: i32, pressure: i32) -> emu::TouchEvent {
+    emu::TouchEvent {
+        touches: vec![emu::Touch {
+            x,
+            y,
+            identifier: 0,
+            pressure,
+            touch_major: 0,
+            touch_minor: 0,
+        }],
+        display: 0,
+    }
+}
+
+async fn grpc_tap(name: &str, x_ratio: f64, y_ratio: f64) -> Result<(), String> {
+    let (w, h) = device_size_from_config(name)
+        .ok_or_else(|| "讀不到實例解析度設定。".to_string())?;
+    let x = ratio_to_px(x_ratio, w) as i32;
+    let y = ratio_to_px(y_ratio, h) as i32;
+    let mut client = grpc_client(name).await?;
+    client
+        .send_touch(tonic::Request::new(touch_event(x, y, 1024)))
+        .await
+        .map_err(|e| format!("gRPC sendTouch 失敗：{}", e))?;
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    client
+        .send_touch(tonic::Request::new(touch_event(x, y, 0)))
+        .await
+        .map_err(|e| format!("gRPC sendTouch 釋放失敗：{}", e))?;
+    Ok(())
+}
+
+async fn grpc_swipe(
+    name: &str,
+    x1_ratio: f64,
+    y1_ratio: f64,
+    x2_ratio: f64,
+    y2_ratio: f64,
+    duration_ms: u32,
+) -> Result<(), String> {
+    let (w, h) = device_size_from_config(name)
+        .ok_or_else(|| "讀不到實例解析度設定。".to_string())?;
+    let (x1, y1) = (ratio_to_px(x1_ratio, w) as i32, ratio_to_px(y1_ratio, h) as i32);
+    let (x2, y2) = (ratio_to_px(x2_ratio, w) as i32, ratio_to_px(y2_ratio, h) as i32);
+    let dur = duration_ms.clamp(50, 3000) as u64;
+    let steps: u64 = (dur / 16).clamp(5, 60);
+    let mut client = grpc_client(name).await?;
+    for i in 0..=steps {
+        let t = i as f64 / steps as f64;
+        let x = (x1 as f64 + (x2 - x1) as f64 * t).round() as i32;
+        let y = (y1 as f64 + (y2 - y1) as f64 * t).round() as i32;
+        client
+            .send_touch(tonic::Request::new(touch_event(x, y, 1024)))
+            .await
+            .map_err(|e| format!("gRPC sendTouch 失敗：{}", e))?;
+        if i < steps {
+            tokio::time::sleep(Duration::from_millis((dur / steps).max(1))).await;
+        }
+    }
+    client
+        .send_touch(tonic::Request::new(touch_event(x2, y2, 0)))
+        .await
+        .map_err(|e| format!("gRPC sendTouch 釋放失敗：{}", e))?;
+    Ok(())
+}
+
+/// Android keyevent 代碼 → gRPC KeyboardEvent W3C key；未對應回 None 走 adb。
+fn grpc_key_name(code: u32) -> Option<&'static str> {
+    match code {
+        3 => Some("GoHome"),
+        4 => Some("GoBack"),
+        19 => Some("ArrowUp"),
+        20 => Some("ArrowDown"),
+        21 => Some("ArrowLeft"),
+        22 => Some("ArrowRight"),
+        23 => Some("Enter"),
+        26 => Some("Power"),
+        61 => Some("Tab"),
+        62 => Some(" "),
+        66 => Some("Enter"),
+        67 => Some("Backspace"),
+        82 => Some("ContextMenu"),
+        84 => Some("Search"),
+        92 => Some("PageUp"),
+        93 => Some("PageDown"),
+        111 => Some("Escape"),
+        112 => Some("Delete"),
+        122 => Some("Home"),
+        123 => Some("End"),
+        187 => Some("AppSwitch"),
+        _ => None,
+    }
+}
+
+async fn grpc_keyevent(name: &str, code: u32) -> Result<(), String> {
+    let key = grpc_key_name(code)
+        .ok_or_else(|| format!("按鍵代碼 {} 無 gRPC 對應。", code))?;
+    let mut client = grpc_client(name).await?;
+    let event = emu::KeyboardEvent {
+        code_type: emu::keyboard_event::KeyCodeType::Usb as i32,
+        event_type: emu::keyboard_event::KeyEventType::Keypress as i32,
+        key_code: 0,
+        key: key.to_string(),
+        text: String::new(),
+    };
+    client
+        .send_key(tonic::Request::new(event))
+        .await
+        .map_err(|e| format!("gRPC sendKey 失敗：{}", e))?;
+    Ok(())
+}
+
 #[tauri::command]
-async fn send_tap(name: String, x_ratio: f64, y_ratio: f64) -> Result<(), String> {
+async fn send_tap(name: String, x_ratio: f64, y_ratio: f64) -> Result<String, String> {
+    if grpc_port_of(&name).is_some() {
+        match grpc_tap(&name, x_ratio, y_ratio).await {
+            Ok(()) => return Ok("grpc".to_string()),
+            Err(_) => invalidate_grpc_client(&name),
+        }
+    }
     tauri::async_runtime::spawn_blocking(move || {
         let serial = serial_of(&name)?;
         let (w, h) = screen_size(&serial)?;
         let x = ratio_to_px(x_ratio, w).to_string();
         let y = ratio_to_px(y_ratio, h).to_string();
         run_cmd_timeout(&adb_exe().to_string_lossy(), &["-s", &serial, "shell", "input", "tap", &x, &y], 15)?;
-        Ok(())
+        Ok("adb".to_string())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1295,7 +1747,13 @@ async fn send_swipe(
     x2_ratio: f64,
     y2_ratio: f64,
     duration_ms: u32,
-) -> Result<(), String> {
+) -> Result<String, String> {
+    if grpc_port_of(&name).is_some() {
+        match grpc_swipe(&name, x1_ratio, y1_ratio, x2_ratio, y2_ratio, duration_ms).await {
+            Ok(()) => return Ok("grpc".to_string()),
+            Err(_) => invalidate_grpc_client(&name),
+        }
+    }
     tauri::async_runtime::spawn_blocking(move || {
         let serial = serial_of(&name)?;
         let (w, h) = screen_size(&serial)?;
@@ -1312,16 +1770,22 @@ async fn send_swipe(
             ],
             15,
         )?;
-        Ok(())
+        Ok("adb".to_string())
     })
     .await
     .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-async fn send_keyevent(name: String, code: u32) -> Result<(), String> {
+async fn send_keyevent(name: String, code: u32) -> Result<String, String> {
     if code > 300 {
         return Err("不支援的按鍵代碼。".to_string());
+    }
+    if grpc_port_of(&name).is_some() {
+        match grpc_keyevent(&name, code).await {
+            Ok(()) => return Ok("grpc".to_string()),
+            Err(_) => invalidate_grpc_client(&name),
+        }
     }
     tauri::async_runtime::spawn_blocking(move || {
         let serial = serial_of(&name)?;
@@ -1330,7 +1794,7 @@ async fn send_keyevent(name: String, code: u32) -> Result<(), String> {
             &["-s", &serial, "shell", "input", "keyevent", &code.to_string()],
             15,
         )?;
-        Ok(())
+        Ok("adb".to_string())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1468,6 +1932,8 @@ pub fn run() {
             install_apk,
             take_screenshot,
             preview_frame,
+            start_preview_stream,
+            stop_preview_stream,
             send_tap,
             send_swipe,
             send_keyevent,

@@ -1,0 +1,97 @@
+// 精簡版 EmulatorController proto，只保留流雲模擬器用到的 RPC 與 message：
+// streamScreenshot / sendTouch / sendKey。
+// 來源：Android Open Source Project, platform/external/qemu
+//   android/android-grpc/services/emulator-controller/proto/emulator_controller.proto
+//   （SDK 內附於 emulator/lib/emulator_controller.proto）
+// 授權：Apache License 2.0（Copyright (C) 2018 The Android Open Source Project）
+// 欄位編號與官方定義一致以維持 wire 相容；未用到的欄位/RPC 省略，
+// google.protobuf.Empty 以本地空 message 代替（wire 格式相同，免 well-known types 相依）。
+// 注意：官方 ImageFormat.ImgFormat 只有 PNG / RGBA8888 / RGB888，無 JPEG；
+// 本專案用 RGBA8888＋伺服器端縮放（width），後端再轉 JPEG 給前端。
+
+syntax = "proto3";
+
+package android.emulation.control;
+
+message Empty {}
+
+service EmulatorController {
+  rpc sendKey(KeyboardEvent) returns (Empty) {}
+  rpc sendTouch(TouchEvent) returns (Empty) {}
+  rpc streamScreenshot(ImageFormat) returns (stream Image) {}
+}
+
+message Touch {
+  int32 x = 1;
+  int32 y = 2;
+  int32 identifier = 3;
+  // 非零表示接觸中，0 表示結束，必須送出否則 identifier 不釋放。
+  int32 pressure = 4;
+  int32 touch_major = 5;
+  int32 touch_minor = 6;
+  // 官方欄位 7 為 expiration enum，省略（預設行為）。
+}
+
+message TouchEvent {
+  repeated Touch touches = 1;
+  int32 display = 2;
+}
+
+message KeyboardEvent {
+  enum KeyCodeType {
+    Usb = 0;
+    Evdev = 1;
+    XKB = 2;
+    Win = 3;
+    Mac = 4;
+  }
+  enum KeyEventType {
+    keydown = 0;
+    keyup = 1;
+    keypress = 2;
+  }
+  KeyCodeType codeType = 1;
+  KeyEventType eventType = 2;
+  int32 keyCode = 3;
+  // W3C key 值，如 "Enter"、"Backspace"、"GoBack"、"GoHome"、"AppSwitch"。
+  string key = 4;
+  string text = 5;
+}
+
+message Rotation {
+  enum SkinRotation {
+    PORTRAIT = 0;
+    LANDSCAPE = 1;
+    REVERSE_PORTRAIT = 2;
+    REVERSE_LANDSCAPE = 3;
+  }
+  SkinRotation rotation = 1;
+  double xAxis = 2;
+  double yAxis = 3;
+  double zAxis = 4;
+}
+
+message ImageFormat {
+  enum ImgFormat {
+    PNG = 0;
+    RGBA8888 = 1;
+    RGB888 = 2;
+  }
+  ImgFormat format = 1;
+  Rotation rotation = 2;
+  // 期望寬度（伺服器端等比縮放，不超過裝置解析度）；0 表示不縮放。
+  uint32 width = 3;
+  uint32 height = 4;
+  uint32 display = 5;
+  // 官方欄位 6 transport / 7 foldedDisplay 省略（走 gRPC 本通道傳幀）。
+}
+
+message Image {
+  ImageFormat format = 1;
+  uint32 width = 2;
+  uint32 height = 3;
+  // RGBA8888 時為 width*height*4 bytes，官方註明由左至右、bottom-up 排列。
+  bytes image = 4;
+  uint32 seq = 5;
+  uint64 timestampUs = 6;
+}

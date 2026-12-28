@@ -1,5 +1,5 @@
 "use strict";
-// 流雲模擬器前端：第一頁實例管理＋第二頁畫面嵌入（預覽級）/鍵鼠映射/克隆
+// 流雲模擬器前端：第一頁實例管理＋第二頁畫面嵌入（v0.3.0 gRPC 串流，adb fallback）/鍵鼠映射/克隆
 const invoke = window.__TAURI__ && window.__TAURI__.core.invoke;
 const listen = window.__TAURI__ && window.__TAURI__.event.listen;
 
@@ -135,6 +135,10 @@ async function refreshInstances() {
 
 async function act(command, name) {
   if (busyInstances.has(name)) return;
+  // 停止/刪除正在預覽的實例時先停預覽，避免串流重連與 fallback 空轉。
+  if ((command === "stop_instance" || command === "delete_instance") && previewName === name) {
+    stopPreview();
+  }
   busyInstances.add(name);
   lastInstanceSignature = null;
   refreshInstances();
@@ -300,13 +304,64 @@ $("btnRefreshEnv").addEventListener("click", async () => {
   }
 });
 
-// ---------- 第二頁：畫面嵌入預覽（adb 輪詢，預覽級，v0.2.1 管線化＋縮圖）＋鍵鼠映射 ----------
+// ---------- 第二頁：畫面嵌入（v0.3.0 gRPC 串流優先，adb 輪詢 fallback）＋鍵鼠映射 ----------
 
 let previewName = "";
-let previewTimer = null; // 非 null 表示預覽迴圈啟動中（管線化，擷取完成立即下一幀）
+let previewTimer = null; // 非 null 表示預覽啟動中（串流或 adb 輪詢）
 let previewGen = 0; // 世代號：切換/停止時讓舊迴圈自行結束
 let previewFrames = 0;
 let previewFpsAt = Date.now();
+let previewMode = ""; // "stream"（gRPC 串流級）或 "poll"（adb 預覽 fallback）
+let lastRouteLogAt = 0;
+
+// 輸入通道標示：gRPC 正常不吵，fallback adb 時節流提示。
+function noteRoute(route) {
+  if (route !== "adb") return;
+  const now = Date.now();
+  if (now - lastRouteLogAt < 10000) return;
+  lastRouteLogAt = now;
+  logMsg("輸入轉發改用 adb（gRPC 不可用或非嵌入實例），延遲較高。");
+}
+
+function countPreviewFrame() {
+  previewFrames += 1;
+  const now = Date.now();
+  if (now - previewFpsAt >= 2000) {
+    const fps = (previewFrames * 1000 / (now - previewFpsAt)).toFixed(1);
+    const label = previewMode === "stream" ? "gRPC 串流" : "adb 預覽 fallback";
+    $("previewFps").textContent = `約 ${fps} fps（${label}）`;
+    previewFrames = 0;
+    previewFpsAt = now;
+  }
+}
+
+// gRPC 串流幀與狀態（後端 event 推送）
+listen("preview-frame", (event) => {
+  const frame = event.payload;
+  if (!frame || frame.name !== previewName || previewMode !== "stream") return;
+  const img = $("previewImg");
+  img.src = frame.dataUrl;
+  img.hidden = false;
+  $("previewEmpty").hidden = true;
+  setPreviewChip(`串流中：${previewName}（${frame.width}×${frame.height}）`, true);
+  countPreviewFrame();
+  renderMarkers();
+});
+listen("preview-stream-status", (event) => {
+  const st = event.payload;
+  if (!st || st.name !== previewName || previewMode !== "stream") return;
+  if (st.state === "error") {
+    logMsg(st.message);
+    // 串流失敗自動切 adb 輪詢 fallback，畫面不中斷。
+    previewMode = "poll";
+    previewGen += 1;
+    previewFrames = 0;
+    previewFpsAt = Date.now();
+    previewLoop(previewGen);
+  } else {
+    setPreviewChip(st.message, st.state === "streaming");
+  }
+});
 
 function syncPreviewOptions(list) {
   const sel = $("previewInstance");
@@ -364,10 +419,10 @@ function setPreviewChip(text, ok) {
   chip.className = "chip " + (ok ? "chip-ok" : "chip-unknown");
 }
 
-// 管線化迴圈（v0.2.1）：擷取完成立即請求下一幀，不等固定 interval；
-// 顯示與擷取重疊，fps 統計維持真實幀數。錯誤時退避 800ms 再試。
+// adb 輪詢 fallback 迴圈（非嵌入實例或串流失敗時）：
+// 擷取完成立即請求下一幀，fps 統計維持真實幀數。錯誤時退避 800ms 再試。
 async function previewLoop(gen) {
-  while (gen === previewGen && previewName) {
+  while (gen === previewGen && previewName && previewMode === "poll") {
     try {
       const frame = await invoke("preview_frame", {
         name: previewName,
@@ -378,15 +433,8 @@ async function previewLoop(gen) {
       img.src = frame.data_url;
       img.hidden = false;
       $("previewEmpty").hidden = true;
-      setPreviewChip(`預覽中：${previewName}（${frame.width}×${frame.height}）`, true);
-      previewFrames += 1;
-      const now = Date.now();
-      if (now - previewFpsAt >= 3000) {
-        const fps = (previewFrames * 1000 / (now - previewFpsAt)).toFixed(1);
-        $("previewFps").textContent = `約 ${fps} fps（預覽級）`;
-        previewFrames = 0;
-        previewFpsAt = now;
-      }
+      setPreviewChip(`adb 預覽：${previewName}（${frame.width}×${frame.height}）`, true);
+      countPreviewFrame();
       renderMarkers();
     } catch (e) {
       if (gen !== previewGen) return;
@@ -397,7 +445,7 @@ async function previewLoop(gen) {
   }
 }
 
-function showPreview(name) {
+async function showPreview(name) {
   previewName = name;
   const sel = $("previewInstance");
   if ([...sel.options].some((o) => o.value === name)) sel.value = name;
@@ -405,15 +453,29 @@ function showPreview(name) {
   previewFrames = 0;
   previewFpsAt = Date.now();
   previewGen += 1;
+  const gen = previewGen;
   previewTimer = true;
-  previewLoop(previewGen);
   $("embedCard").scrollIntoView({ behavior: "smooth", block: "start" });
+  // 優先 gRPC 串流；非嵌入實例後端會拒絕，改 adb 輪詢 fallback。
+  try {
+    await invoke("start_preview_stream", { name, quality: $("previewQuality").value });
+    if (gen !== previewGen) return;
+    previewMode = "stream";
+    setPreviewChip("gRPC 串流連線中：" + name, false);
+  } catch (e) {
+    if (gen !== previewGen) return;
+    logMsg(String(e));
+    previewMode = "poll";
+    previewLoop(gen);
+  }
 }
 
 function stopPreview() {
   previewName = "";
+  previewMode = "";
   previewGen += 1;
   previewTimer = null;
+  invoke("stop_preview_stream").catch(() => {});
   $("btnPreviewToggle").textContent = "顯示預覽";
   setPreviewChip("預覽未啟動", false);
   $("previewFps").textContent = "";
@@ -433,6 +495,10 @@ $("btnPreviewToggle").addEventListener("click", () => {
 });
 $("previewInstance").addEventListener("change", (e) => {
   if (previewTimer) showPreview(e.target.value);
+});
+$("previewQuality").addEventListener("change", () => {
+  // 畫質影響串流請求寬度，預覽中切換需重啟串流。
+  if (previewTimer && previewName) showPreview(previewName);
 });
 
 // 滑鼠觸控：短按=點按，拖曳=滑動；座標以比例傳後端依解析度換算。
@@ -468,13 +534,13 @@ $("previewBox").addEventListener("pointerup", async (event) => {
   const dist = Math.hypot(end.x - start.x, end.y - start.y);
   try {
     if (dist < 0.02) {
-      await invoke("send_tap", { name: previewName, xRatio: end.x, yRatio: end.y });
+      noteRoute(await invoke("send_tap", { name: previewName, xRatio: end.x, yRatio: end.y }));
     } else {
       const dur = Math.min(1000, Math.max(100, Date.now() - start.at));
-      await invoke("send_swipe", {
+      noteRoute(await invoke("send_swipe", {
         name: previewName, x1Ratio: start.x, y1Ratio: start.y,
         x2Ratio: end.x, y2Ratio: end.y, durationMs: dur,
-      });
+      }));
     }
   } catch (e) {
     logMsg("觸控轉發失敗：" + e);
@@ -663,14 +729,14 @@ $("previewBox").addEventListener("keydown", async (event) => {
   event.preventDefault();
   try {
     if (mapping.action === "tap") {
-      await invoke("send_tap", { name: previewName, xRatio: mapping.x, yRatio: mapping.y });
+      noteRoute(await invoke("send_tap", { name: previewName, xRatio: mapping.x, yRatio: mapping.y }));
     } else if (SWIPE_PRESETS[mapping.action]) {
       const [x1, y1, x2, y2] = SWIPE_PRESETS[mapping.action];
-      await invoke("send_swipe", {
+      noteRoute(await invoke("send_swipe", {
         name: previewName, x1Ratio: x1, y1Ratio: y1, x2Ratio: x2, y2Ratio: y2, durationMs: 250,
-      });
+      }));
     } else if (mapping.action === "keyevent") {
-      await invoke("send_keyevent", { name: previewName, code: mapping.code });
+      noteRoute(await invoke("send_keyevent", { name: previewName, code: mapping.code }));
     }
   } catch (e) {
     logMsg("鍵盤映射轉發失敗：" + e);

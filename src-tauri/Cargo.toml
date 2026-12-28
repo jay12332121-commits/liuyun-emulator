@@ -1,6 +1,6 @@
 [package]
 name = "liuyun-emulator"
-version = "0.2.1"
+version = "0.3.0"
 description = "流雲模擬器 Windows 版（第一頁 MVP：實例管理）"
 edition = "2021"
 
@@ -10,6 +10,10 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
+# gRPC proto 編譯（v0.3.0）：tonic-build 與 tonic/prost 同代（0.12/0.13）；
+# protoc-bin-vendored 免建置機安裝 protoc、免改 workflow。
+tonic-build = "0.12"
+protoc-bin-vendored = "3"
 
 [dependencies]
 tauri = { version = "2", features = [] }
@@ -17,3 +21,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # 預覽縮圖：只啟用 PNG 解碼＋JPEG 編碼，控制建置時間與體積（v0.2.1）
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+# gRPC 串流嵌入（v0.3.0）：官方 EmulatorController client。
+# 只用 channel/codegen 相關預設特性，不啟用 TLS（本機 loopback 明文）。
+tonic = "0.12"
+prost = "0.13"
+tokio = { version = "1", features = ["time", "sync", "rt"] }
