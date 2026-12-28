@@ -1252,9 +1252,8 @@ async fn preview_frame(name: String, quality: Option<String>) -> Result<PreviewF
                 let target_h = ((height as u64 * max_w as u64) / width as u64).max(1) as u32;
                 let thumb = img.thumbnail(max_w, target_h);
                 let mut buf: Vec<u8> = Vec::new();
-                let encoder =
+                let mut encoder =
                     image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, jpeg_q);
-                use image::ImageEncoder as _;
                 if encoder.encode_image(&thumb.to_rgb8()).is_ok() && !buf.is_empty() {
                     return Ok(PreviewFrame {
                         data_url: format!("data:image/jpeg;base64,{}", base64_encode(&buf)),
