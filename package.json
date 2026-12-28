@@ -1,0 +1,14 @@
+{
+  "name": "liuyun-emulator",
+  "version": "0.1.0",
+  "private": true,
+  "description": "流雲模擬器 Windows 版（Tauri 2 外殼＋官方 Android Emulator 引擎）",
+  "scripts": {
+    "tauri": "tauri",
+    "dev": "tauri dev",
+    "build": "tauri build"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2"
+  }
+}

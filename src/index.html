@@ -1,0 +1,135 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>流雲模擬器</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <svg class="brand-icon" viewBox="0 0 48 48" aria-hidden="true"><rect x="2" y="2" width="44" height="44" rx="10" fill="#0a2a54"/><ellipse cx="19" cy="27" rx="9" ry="7" fill="#38bdf8"/><ellipse cx="28" cy="22" rx="9" ry="9" fill="#7dd3fc"/><rect x="14" y="26" width="20" height="8" fill="#7dd3fc"/><polygon points="21,21 21,31 30,26" fill="#ffffff"/></svg>
+    <div>
+      <h1>流雲模擬器</h1>
+      <p class="subtitle">Windows 版 · 第一頁 MVP（實例管理）v0.1.0</p>
+    </div>
+  </div>
+  <div class="env-chips" id="envChips">
+    <span class="chip chip-unknown" id="chipSdk">SDK 檢查中</span>
+    <span class="chip chip-unknown" id="chipAccel">加速檢查中</span>
+    <span class="chip chip-unknown" id="chipJava">Java 檢查中</span>
+    <button class="btn btn-ghost" id="btnRefreshEnv" type="button">重新檢查</button>
+  </div>
+</header>
+
+<main>
+  <!-- 首次啟動安裝 -->
+  <section class="card setup-card" id="setupCard" hidden>
+    <h2>首次啟動：下載官方元件</h2>
+    <p>流雲模擬器不內含 Android SDK。勾選同意後，程式會從 Google 官方下載命令列工具、模擬器引擎與系統映像（google_apis，無 Google Play 商店），約 1–2GB，安裝到你的使用者資料夾。若電腦沒有 Java，會一併從 Adoptium 官方下載 Temurin JRE 17。</p>
+    <label class="agree">
+      <input type="checkbox" id="agreeLicense">
+      <span>我同意 <a href="#" id="licenseLink">Android SDK 授權條款</a>，並授權程式從 Google 官方下載元件。</span>
+    </label>
+    <div class="row">
+      <button class="btn btn-primary" id="btnSetup" type="button" disabled>開始下載安裝</button>
+      <span class="hint" id="setupHint">下載期間請勿關閉視窗。</span>
+    </div>
+    <pre class="log" id="setupLog" hidden></pre>
+  </section>
+
+  <!-- WHPX 引導 -->
+  <section class="card warn-card" id="accelCard" hidden>
+    <h2>硬體加速尚未就緒</h2>
+    <p id="accelText"></p>
+    <p>建議：BIOS/UEFI 開啟 Intel VT-x 或 AMD SVM，並在 Windows「開啟或關閉 Windows 功能」啟用「Windows Hypervisor Platform」，重新開機後再檢查。沒有加速模擬器會非常慢。</p>
+    <button class="btn btn-ghost" id="btnAccelGuide" type="button">開啟 Google 官方加速設定說明</button>
+  </section>
+
+  <!-- 實例管理 -->
+  <section class="card">
+    <div class="section-head">
+      <h2>我的實例</h2>
+      <div class="row">
+        <button class="btn btn-ghost" id="btnScreenshot" type="button">截圖</button>
+        <button class="btn btn-primary" id="btnShowCreate" type="button">＋ 建立實例</button>
+      </div>
+    </div>
+    <div class="instance-grid" id="instanceGrid">
+      <p class="empty">讀取中…</p>
+    </div>
+  </section>
+
+  <!-- 建立實例 -->
+  <section class="card" id="createCard" hidden>
+    <h2>建立實例</h2>
+    <form id="createForm" class="form-grid">
+      <label>名稱（英文/數字/底線）
+        <input id="fName" type="text" placeholder="Liuyun_1" pattern="[A-Za-z0-9_-]+" required>
+      </label>
+      <label>Android 版本
+        <select id="fApi">
+          <option value="35">Android 15（API 35）</option>
+          <option value="34" selected>Android 14（API 34）</option>
+          <option value="33">Android 13（API 33）</option>
+          <option value="31">Android 12（API 31）</option>
+        </select>
+      </label>
+      <label>解析度
+        <select id="fRes">
+          <option value="1080x2400x420" selected>1080 × 2400（手機）</option>
+          <option value="720x1280x320">720 × 1280（省資源）</option>
+          <option value="1440x2560x560">1440 × 2560（高解析）</option>
+          <option value="1920x1200x240">1920 × 1200（平板橫向）</option>
+        </select>
+      </label>
+      <label>記憶體 RAM
+        <select id="fRam">
+          <option value="2048">2 GB</option>
+          <option value="4096" selected>4 GB</option>
+          <option value="6144">6 GB</option>
+          <option value="8192">8 GB</option>
+        </select>
+      </label>
+      <label>CPU 核心
+        <select id="fCores">
+          <option value="2">2 核</option>
+          <option value="4" selected>4 核</option>
+          <option value="6">6 核</option>
+          <option value="8">8 核</option>
+        </select>
+      </label>
+      <div class="form-actions">
+        <button class="btn btn-primary" type="submit" id="btnCreate">建立</button>
+        <button class="btn btn-ghost" type="button" id="btnCancelCreate">取消</button>
+      </div>
+    </form>
+    <p class="hint">首次使用某個 Android 版本會先下載該系統映像（約 1GB），建立時間較長。</p>
+  </section>
+
+  <!-- APK 拖放 -->
+  <section class="card drop-card" id="dropCard">
+    <h2>安裝 APK</h2>
+    <p>把 .apk 檔案拖進這個視窗，放開就安裝到執行中的實例（覆蓋安裝、自動授權）。請先啟動一個實例。</p>
+  </section>
+
+  <!-- 截圖預覽 -->
+  <section class="card" id="shotCard" hidden>
+    <h2>最新截圖</h2>
+    <p class="hint" id="shotPath"></p>
+    <img id="shotImg" alt="模擬器截圖">
+  </section>
+
+  <section class="card">
+    <h2>訊息</h2>
+    <pre class="log" id="msgLog">就緒。</pre>
+  </section>
+
+  <footer class="foot">
+    底層引擎：Google 官方 Android Emulator。google_apis 映像無 Google Play 商店與 Play 認證；高幀遊戲效能以官方引擎為上限。鍵鼠映射、巨集、快照、畫面嵌入列第二頁。
+  </footer>
+</main>
+<script src="main.js"></script>
+</body>
+</html>
