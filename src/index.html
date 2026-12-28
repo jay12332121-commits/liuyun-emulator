@@ -12,7 +12,7 @@
     <svg class="brand-icon" viewBox="0 0 48 48" aria-hidden="true"><rect x="2" y="2" width="44" height="44" rx="10" fill="#0a2a54"/><ellipse cx="19" cy="27" rx="9" ry="7" fill="#38bdf8"/><ellipse cx="28" cy="22" rx="9" ry="9" fill="#7dd3fc"/><rect x="14" y="26" width="20" height="8" fill="#7dd3fc"/><polygon points="21,21 21,31 30,26" fill="#ffffff"/></svg>
     <div>
       <h1>流雲模擬器</h1>
-      <p class="subtitle">Windows 版 · 第一頁 MVP（實例管理）v0.1.0</p>
+      <p class="subtitle">Windows 版 · 第一頁 MVP（實例管理）v0.1.1</p>
     </div>
   </div>
   <div class="env-chips" id="envChips">
@@ -34,7 +34,7 @@
     </label>
     <div class="row">
       <button class="btn btn-primary" id="btnSetup" type="button" disabled>開始下載安裝</button>
-      <span class="hint" id="setupHint">下載期間請勿關閉視窗。</span>
+      <span class="hint" id="setupHint">下載期間請勿關閉視窗；失敗會自動重試，已下載元件不重下。</span>
     </div>
     <pre class="log" id="setupLog" hidden></pre>
   </section>
@@ -111,7 +111,7 @@
   <!-- APK 拖放 -->
   <section class="card drop-card" id="dropCard">
     <h2>安裝 APK</h2>
-    <p>把 .apk 檔案拖進這個視窗，放開就安裝到執行中的實例（覆蓋安裝、自動授權）。請先啟動一個實例。</p>
+    <p>把 .apk 檔案拖進這個視窗（可多個），放開就逐一安裝到執行中的實例（覆蓋安裝、自動授權），非 APK 檔案會略過並回報。請先啟動一個實例並等它進桌面。</p>
   </section>
 
   <!-- 截圖預覽 -->

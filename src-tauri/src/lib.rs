@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 
 const CMDLINE_TOOLS_URL: &str =
@@ -73,11 +74,45 @@ fn bundled_java_home() -> Option<PathBuf> {
     None
 }
 
-fn java_ready() -> bool {
-    if bundled_java_home().is_some() {
-        return true;
+/// 解析 java -version 輸出的主版本（1.8 視為 8）。sdkmanager 需要 Java 17+，
+/// 舊版 Java 存在但不能用，必須驗版本不能只看指令是否存在。
+fn java_major_version(text: &str) -> Option<u32> {
+    let start = text.find("version")?;
+    let rest = &text[start..];
+    let quoted = rest.split('"').nth(1)?;
+    let mut parts = quoted.split('.');
+    let first: u32 = parts.next()?.parse().ok()?;
+    if first == 1 {
+        parts.next()?.parse().ok()
+    } else {
+        Some(first)
     }
-    run_cmd("java", &["-version"]).is_ok()
+}
+
+fn java_cmd_ready(program: &str) -> bool {
+    match run_cmd_timeout(program, &["-version"], 15) {
+        Ok(t) => java_major_version(&t).map(|v| v >= 17).unwrap_or(false),
+        Err(e) => java_major_version(&e).map(|v| v >= 17).unwrap_or(false),
+    }
+}
+
+fn java_ready() -> bool {
+    if let Some(jh) = bundled_java_home() {
+        // 下載中斷可能留下損壞的 JRE，實際跑一次驗證，不能只看檔案存在。
+        if java_cmd_ready(&jh.join("bin").join("java.exe").to_string_lossy()) {
+            return true;
+        }
+    }
+    java_cmd_ready("java")
+}
+
+/// cmdline-tools 完整性：bat 存在但 lib 缺失（下載/複製中斷）視為未安裝。
+fn cmdline_ready() -> bool {
+    if !sdkmanager_bat().exists() || !avdmanager_bat().exists() {
+        return false;
+    }
+    let lib = sdk_root().join("cmdline-tools").join("latest").join("lib");
+    fs::read_dir(&lib).map(|mut d| d.next().is_some()).unwrap_or(false)
 }
 
 // ---------- 程序執行 ----------
@@ -97,16 +132,17 @@ fn base_command(program: &str) -> Command {
     cmd
 }
 
-/// 執行並回傳 stdout+stderr；非零結束碼回 Err（附輸出尾段方便判讀）。
-fn run_cmd(program: &str, args: &[&str]) -> Result<String, String> {
-    run_cmd_in(program, args, None)
-}
-
-fn run_cmd_in(program: &str, args: &[&str], stdin_text: Option<&str>) -> Result<String, String> {
+/// 執行並回傳 (成功?, stdout+stderr)。所有外部指令都有逾時，避免 adb/sdkmanager
+/// 卡住時介面跟著凍結；stdout/stderr 用執行緒讀取，避免管線塞滿死鎖。
+fn run_cmd_core(
+    program: &str,
+    args: &[&str],
+    stdin_text: Option<&str>,
+    timeout_secs: u64,
+) -> Result<(bool, String), String> {
+    use std::io::{Read, Write};
     let mut cmd = base_command(program);
-    cmd.args(args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
     if stdin_text.is_some() {
         cmd.stdin(Stdio::piped());
     }
@@ -114,32 +150,100 @@ fn run_cmd_in(program: &str, args: &[&str], stdin_text: Option<&str>) -> Result<
         .spawn()
         .map_err(|e| format!("無法執行 {}：{}", program, e))?;
     if let Some(text) = stdin_text {
-        use std::io::Write;
         if let Some(mut stdin) = child.stdin.take() {
             let _ = stdin.write_all(text.as_bytes());
         }
     }
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("等待 {} 結束失敗：{}", program, e))?;
+    let mut out_pipe = child.stdout.take();
+    let mut err_pipe = child.stderr.take();
+    let out_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(p) = out_pipe.as_mut() {
+            let _ = p.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(p) = err_pipe.as_mut() {
+            let _ = p.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = out_thread.join();
+                    let _ = err_thread.join();
+                    return Err(format!(
+                        "{} 執行逾時（超過 {} 秒已強制停止），請檢查網路或實例狀態後重試。",
+                        program, timeout_secs
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(e) => return Err(format!("等待 {} 結束失敗：{}", program, e)),
+        }
+    };
+    let stdout = out_thread.join().unwrap_or_default();
+    let stderr = err_thread.join().unwrap_or_default();
     let text = format!(
         "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
+        String::from_utf8_lossy(&stdout),
+        String::from_utf8_lossy(&stderr)
     );
-    if out.status.success() {
+    Ok((status.success(), text))
+}
+
+fn tail_text(text: &str, max: usize) -> String {
+    text.chars()
+        .rev()
+        .take(max)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect()
+}
+
+/// 執行並回傳 stdout+stderr；非零結束碼回 Err（附輸出尾段方便判讀）。
+fn run_cmd_timeout(program: &str, args: &[&str], timeout_secs: u64) -> Result<String, String> {
+    run_cmd_in_timeout(program, args, None, timeout_secs)
+}
+
+fn run_cmd_in_timeout(
+    program: &str,
+    args: &[&str],
+    stdin_text: Option<&str>,
+    timeout_secs: u64,
+) -> Result<String, String> {
+    let (ok, text) = run_cmd_core(program, args, stdin_text, timeout_secs)?;
+    if ok {
         Ok(text)
     } else {
-        let tail: String = text.chars().rev().take(1200).collect::<String>()
-            .chars().rev().collect();
-        Err(format!("{} 執行失敗（{}）：\n{}", program, out.status, tail))
+        Err(format!(
+            "{} 執行失敗：\n{}",
+            program,
+            tail_text(&text, 1200)
+        ))
     }
 }
 
 fn powershell(script: &str) -> Result<String, String> {
-    run_cmd(
+    powershell_timeout(script, 300)
+}
+
+fn powershell_timeout(script: &str, timeout_secs: u64) -> Result<String, String> {
+    // ErrorActionPreference=Stop：否則 PowerShell 錯誤可能仍回傳結束碼 0，造成假成功。
+    let full = format!("$ErrorActionPreference='Stop'; {}", script);
+    run_cmd_timeout(
         "powershell",
-        &["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script],
+        &["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &full],
+        timeout_secs,
     )
 }
 
@@ -161,31 +265,50 @@ struct EnvStatus {
     setup_needed: bool,
 }
 
+/// 解析 -accel-check 輸出。注意「not installed / not usable」也含 installed/usable，
+/// 必須先排除否定句，否則會誤判加速可用。
+fn accel_ok_from(text: &str, exit_ok: bool) -> bool {
+    let t = text.to_lowercase();
+    if t.contains("not installed")
+        || t.contains("not usable")
+        || t.contains("not available")
+        || t.contains("unusable")
+        || t.contains("is not")
+    {
+        return false;
+    }
+    exit_ok && (t.contains("usable") || t.contains("installed"))
+}
+
+fn accel_status() -> (String, bool) {
+    if !emulator_exe().exists() {
+        return ("尚未安裝模擬器引擎".to_string(), false);
+    }
+    match run_cmd_core(&emulator_exe().to_string_lossy(), &["-accel-check"], None, 20) {
+        Ok((exit_ok, text)) => {
+            let ok = accel_ok_from(&text, exit_ok);
+            (text.trim().to_string(), ok)
+        }
+        Err(e) => (e, false),
+    }
+}
+
 fn env_status() -> EnvStatus {
     let emulator_ready = emulator_exe().exists();
     let adb_ready = adb_exe().exists();
-    let cmdline_ready = sdkmanager_bat().exists();
-    let (accel_text, accel_ok) = if emulator_ready {
-        match run_cmd(&emulator_exe().to_string_lossy(), &["-accel-check"]) {
-            Ok(t) => {
-                let ok = t.to_lowercase().contains("usable")
-                    || t.to_lowercase().contains("installed");
-                (t.trim().to_string(), ok)
-            }
-            Err(e) => (e, false),
-        }
-    } else {
-        ("尚未安裝模擬器引擎".to_string(), false)
-    };
+    let cmdline = cmdline_ready();
+    let java = java_ready();
+    let (accel_text, accel_ok) = accel_status();
     EnvStatus {
         sdk_path: sdk_root().display().to_string(),
         emulator_ready,
         adb_ready,
-        cmdline_ready,
-        java_ready: java_ready(),
+        cmdline_ready: cmdline,
+        java_ready: java,
         accel_text,
         accel_ok,
-        setup_needed: !(emulator_ready && adb_ready && cmdline_ready),
+        // Java 缺失時 sdkmanager/avdmanager 不能用，也要顯示安裝卡片補裝。
+        setup_needed: !(emulator_ready && adb_ready && cmdline && java),
     }
 }
 
@@ -193,7 +316,16 @@ fn env_status() -> EnvStatus {
 async fn check_environment() -> EnvStatus {
     tauri::async_runtime::spawn_blocking(env_status)
         .await
-        .unwrap_or_else(|_| env_status())
+        .unwrap_or_else(|_| EnvStatus {
+            sdk_path: String::new(),
+            emulator_ready: false,
+            adb_ready: false,
+            cmdline_ready: false,
+            java_ready: false,
+            accel_text: "環境檢查執行失敗，請按重新檢查。".to_string(),
+            accel_ok: false,
+            setup_needed: true,
+        })
 }
 
 // ---------- 首次啟動：授權同意後官方下載 ----------
@@ -202,52 +334,120 @@ fn log(app: &AppHandle, msg: &str) {
     let _ = app.emit("setup-log", msg.to_string());
 }
 
+/// 下載並解壓縮，失敗自動重試 3 次；每次重試前清掉半成品 zip，
+/// 已成功下載的元件由呼叫端檢查存在後跳過，不重下。
 fn download_and_unzip(app: &AppHandle, url: &str, dest_dir: &Path, label: &str) -> Result<(), String> {
-    fs::create_dir_all(dest_dir).map_err(|e| e.to_string())?;
+    fs::create_dir_all(dest_dir).map_err(|e| format!("無法建立目錄 {}：{}", dest_dir.display(), e))?;
     let zip = dest_dir.join("download.zip");
-    log(app, &format!("下載{}中（官方來源）…", label));
-    powershell(&format!(
-        "$ProgressPreference='SilentlyContinue'; Invoke-WebRequest -Uri '{}' -OutFile {}",
-        url,
-        ps_quote(&zip)
-    ))?;
-    log(app, &format!("解壓縮{}中…", label));
-    powershell(&format!(
-        "Expand-Archive -Force -Path {} -DestinationPath {}",
-        ps_quote(&zip),
-        ps_quote(dest_dir)
-    ))?;
+    let mut last_err = String::new();
+    for attempt in 1..=3 {
+        let _ = fs::remove_file(&zip);
+        log(
+            app,
+            &format!("下載{}中（官方來源，第 {}/3 次嘗試）…", label, attempt),
+        );
+        let dl = powershell_timeout(
+            &format!(
+                "$ProgressPreference='SilentlyContinue'; [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; Invoke-WebRequest -UseBasicParsing -Uri '{}' -OutFile {}",
+                url,
+                ps_quote(&zip)
+            ),
+            1800,
+        );
+        match dl {
+            Ok(_) => {
+                let size = fs::metadata(&zip).map(|m| m.len()).unwrap_or(0);
+                if size < 1024 {
+                    last_err = format!("下載檔案異常（僅 {} bytes）", size);
+                    continue;
+                }
+                log(app, &format!("解壓縮{}中…", label));
+                match powershell_timeout(
+                    &format!(
+                        "Expand-Archive -Force -Path {} -DestinationPath {}",
+                        ps_quote(&zip),
+                        ps_quote(dest_dir)
+                    ),
+                    600,
+                ) {
+                    Ok(_) => {
+                        let _ = fs::remove_file(&zip);
+                        return Ok(());
+                    }
+                    Err(e) => last_err = e,
+                }
+            }
+            Err(e) => last_err = e,
+        }
+        if attempt < 3 {
+            log(app, &format!("{}下載失敗，稍後自動重試…", label));
+            std::thread::sleep(Duration::from_secs(3));
+        }
+    }
     let _ = fs::remove_file(&zip);
-    Ok(())
+    Err(format!(
+        "{}下載失敗（已重試 3 次）。請檢查網路連線後再按一次開始下載安裝，已完成的元件不會重下；若持續失敗，可能是官方下載網址已更新，請把此訊息截圖回報。\n原始錯誤：{}",
+        label,
+        tail_text(&last_err, 800)
+    ))
+}
+
+/// 安裝前檢查磁碟剩餘空間（元件約需 4GB 以上含映像與實例）。
+fn check_disk_space(app: &AppHandle) {
+    let script = format!(
+        "(Get-PSDrive -Name ([IO.Path]::GetPathRoot({}))[0]).Free",
+        ps_quote(&app_root())
+    );
+    if let Ok(out) = powershell_timeout(&script, 30) {
+        if let Ok(free) = out.trim().parse::<u64>() {
+            let free_gb = free as f64 / 1_073_741_824.0;
+            log(app, &format!("磁碟剩餘空間約 {:.1} GB。", free_gb));
+            if free_gb < 6.0 {
+                log(app, "警告：剩餘空間偏低，下載或建立實例可能失敗，建議先清理磁碟。");
+            }
+        }
+    }
 }
 
 fn run_setup(app: &AppHandle) -> Result<String, String> {
     let root = app_root();
-    fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+    fs::create_dir_all(&root).map_err(|e| format!("無法建立程式目錄：{}", e))?;
+    check_disk_space(app);
 
-    // 1) Java（sdkmanager 需要 JDK/JRE 17）；沒有就從 Adoptium 官方下載 Temurin JRE
-    if !java_ready() {
+    // 1) Java（sdkmanager 需要 17+）；沒有或版本太舊就從 Adoptium 官方下載 Temurin JRE。
+    //    已就緒的元件跳過不重下，中斷後重跑只補缺的部分。
+    if java_ready() {
+        log(app, "Java 已就緒，跳過下載。");
+    } else {
+        // 清掉可能損壞的舊 JRE 半成品再重下。
+        let _ = fs::remove_dir_all(root.join("jre"));
         download_and_unzip(app, TEMURIN_JRE_URL, &root.join("jre"), "Java 執行環境")?;
         if !java_ready() {
-            return Err("Java 下載後仍無法執行，請手動安裝 JDK 17 後重試。".to_string());
+            return Err("Java 下載後仍無法執行（需要 17 以上），請手動安裝 JDK 17 後再按開始下載安裝。".to_string());
         }
         log(app, "Java 就緒。");
     }
 
-    // 2) Android cmdline-tools（Google 官方）
+    // 2) Android cmdline-tools（Google 官方）；完整性不足（中斷半成品）就重裝。
     let sdk = sdk_root();
-    if !sdkmanager_bat().exists() {
+    if cmdline_ready() {
+        log(app, "命令列工具已就緒，跳過下載。");
+    } else {
         let tmp = root.join("cmdline-tmp");
+        let _ = fs::remove_dir_all(&tmp);
         download_and_unzip(app, CMDLINE_TOOLS_URL, &tmp, "Android 命令列工具")?;
         // zip 內為 cmdline-tools/，需放到 <sdk>/cmdline-tools/latest/
         let latest = sdk.join("cmdline-tools").join("latest");
-        fs::create_dir_all(&latest).map_err(|e| e.to_string())?;
+        fs::create_dir_all(&latest).map_err(|e| format!("無法建立目錄：{}", e))?;
         powershell(&format!(
             "Copy-Item -Recurse -Force {} {}",
             ps_quote(&tmp.join("cmdline-tools").join("*")),
             ps_quote(&latest)
         ))?;
         let _ = fs::remove_dir_all(&tmp);
+        if !cmdline_ready() {
+            return Err("命令列工具安裝後驗證失敗，請再按一次開始下載安裝重試。".to_string());
+        }
         log(app, "命令列工具就緒。");
     }
 
@@ -255,24 +455,65 @@ fn run_setup(app: &AppHandle) -> Result<String, String> {
     log(app, "接受 Android SDK 授權中…");
     let yes = "y\n".repeat(30);
     let sdk_arg = format!("--sdk_root={}", sdk.display());
-    let _ = run_cmd_in(
+    if let Err(e) = run_cmd_in_timeout(
         &sdkmanager_bat().to_string_lossy(),
         &[&sdk_arg, "--licenses"],
         Some(&yes),
-    );
+        300,
+    ) {
+        log(app, &format!("授權接受步驟回報異常，繼續嘗試安裝元件：{}", tail_text(&e, 300)));
+    }
 
-    // 4) 安裝元件：platform-tools、emulator、預設系統映像（google_apis，無 Play 商店）
-    log(app, "下載模擬器引擎與系統映像中（約 1–2GB，請耐心等候）…");
-    run_cmd(
-        &sdkmanager_bat().to_string_lossy(),
-        &[
-            &sdk_arg,
-            "platform-tools",
-            "emulator",
-            "system-images;android-34;google_apis;x86_64",
-        ],
-    )?;
-    log(app, "元件安裝完成。");
+    // 4) 安裝元件：只裝缺少的（sdkmanager 本身也會跳過已安裝版本）
+    let image_pkg = "system-images;android-34;google_apis;x86_64";
+    let image_img = sdk
+        .join("system-images")
+        .join("android-34")
+        .join("google_apis")
+        .join("x86_64")
+        .join("system.img");
+    let mut pkgs: Vec<&str> = Vec::new();
+    if !adb_exe().exists() {
+        pkgs.push("platform-tools");
+    }
+    if !emulator_exe().exists() {
+        pkgs.push("emulator");
+    }
+    if !image_img.exists() {
+        pkgs.push(image_pkg);
+    }
+    if pkgs.is_empty() {
+        log(app, "模擬器引擎與系統映像已就緒，跳過下載。");
+    } else {
+        log(app, "下載模擬器引擎與系統映像中（約 1–2GB，請勿關閉視窗）…");
+        let mut args: Vec<&str> = vec![&sdk_arg];
+        args.extend(pkgs.iter().copied());
+        run_cmd_timeout(&sdkmanager_bat().to_string_lossy(), &args, 3600).map_err(|e| {
+            format!(
+                "元件下載失敗，請檢查網路後再按一次開始下載安裝（已下載部分不會重下）。\n{}",
+                e
+            )
+        })?;
+    }
+
+    // 5) 完成驗證，不假成功
+    let mut missing: Vec<&str> = Vec::new();
+    if !emulator_exe().exists() {
+        missing.push("模擬器引擎");
+    }
+    if !adb_exe().exists() {
+        missing.push("platform-tools");
+    }
+    if !image_img.exists() {
+        missing.push("Android 14 系統映像");
+    }
+    if !missing.is_empty() {
+        return Err(format!(
+            "安裝未完成，缺少：{}。請再按一次開始下載安裝補齊。",
+            missing.join("、")
+        ));
+    }
+    log(app, "元件安裝完成並驗證通過。");
     Ok("安裝完成，可以建立第一個實例了。".to_string())
 }
 
@@ -320,23 +561,60 @@ fn parse_ini(path: &Path) -> HashMap<String, String> {
     map
 }
 
-/// 執行中的模擬器：serial -> AVD 名稱
+/// 執行中的模擬器：AVD 名稱 -> serial（serial 可能為空，代表程序在跑但 adb 尚未連上）。
 fn running_map() -> HashMap<String, String> {
     let mut map = HashMap::new();
     if !adb_exe().exists() {
         return map;
     }
-    if let Ok(out) = run_cmd(&adb_exe().to_string_lossy(), &["devices"]) {
-        for line in out.lines() {
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() >= 2 && parts[0].starts_with("emulator-") && parts[1] == "device" {
-                let serial = parts[0].to_string();
-                if let Ok(name_out) = run_cmd(
-                    &adb_exe().to_string_lossy(),
-                    &["-s", &serial, "emu", "avd", "name"],
-                ) {
-                    if let Some(name) = name_out.lines().next() {
-                        map.insert(name.trim().to_string(), serial);
+    let mut need_fallback = false;
+    match run_cmd_timeout(&adb_exe().to_string_lossy(), &["devices"], 20) {
+        Ok(out) => {
+            for line in out.lines() {
+                let parts: Vec<&str> = line.split_whitespace().collect();
+                if parts.len() >= 2 && parts[0].starts_with("emulator-") {
+                    if parts[1] == "device" {
+                        let serial = parts[0].to_string();
+                        match run_cmd_timeout(
+                            &adb_exe().to_string_lossy(),
+                            &["-s", &serial, "emu", "avd", "name"],
+                            10,
+                        ) {
+                            Ok(name_out) => {
+                                if let Some(name) = name_out.lines().next() {
+                                    let name = name.trim().to_string();
+                                    if !name.is_empty() && name != "OK" {
+                                        map.insert(name, serial);
+                                    } else {
+                                        need_fallback = true;
+                                    }
+                                }
+                            }
+                            Err(_) => need_fallback = true,
+                        }
+                    } else {
+                        // offline / unauthorized：程序可能還在開機，不能當成已停止。
+                        need_fallback = true;
+                    }
+                }
+            }
+        }
+        Err(_) => need_fallback = true,
+    }
+    if need_fallback {
+        // adb 查不到時，從程序命令列找 qemu 的 -avd 名稱，避免重複啟動同一實例。
+        if let Ok(out) = powershell_timeout(
+            "Get-CimInstance Win32_Process -Filter \"Name like 'qemu-system%'\" | ForEach-Object { $_.CommandLine }",
+            30,
+        ) {
+            for line in out.lines() {
+                let tokens: Vec<&str> = line.split_whitespace().collect();
+                for i in 0..tokens.len() {
+                    if tokens[i] == "-avd" {
+                        if let Some(name) = tokens.get(i + 1) {
+                            let name = name.trim_matches('"').to_string();
+                            map.entry(name).or_insert_with(String::new);
+                        }
                     }
                 }
             }
@@ -375,7 +653,7 @@ fn list_instances_inner() -> Vec<Instance> {
                     .unwrap_or_else(|| "?".to_string());
                 let serial = running.get(&name).cloned().unwrap_or_default();
                 list.push(Instance {
-                    running: !serial.is_empty(),
+                    running: running.contains_key(&name),
                     serial,
                     name,
                     api,
@@ -392,10 +670,10 @@ fn list_instances_inner() -> Vec<Instance> {
 }
 
 #[tauri::command]
-async fn list_instances() -> Vec<Instance> {
+async fn list_instances() -> Result<Vec<Instance>, String> {
     tauri::async_runtime::spawn_blocking(list_instances_inner)
         .await
-        .unwrap_or_default()
+        .map_err(|e| format!("讀取實例清單失敗：{}", e))
 }
 
 #[derive(Deserialize)]
@@ -414,10 +692,11 @@ fn patch_config(avd_dir: &Path, updates: &[(&str, String)]) -> Result<(), String
     let text = fs::read_to_string(&cfg_path).map_err(|e| e.to_string())?;
     let mut lines: Vec<String> = text.lines().map(|s| s.to_string()).collect();
     for (key, value) in updates {
-        let prefix = format!("{}=", key);
         let mut found = false;
         for line in lines.iter_mut() {
-            if line.starts_with(&prefix) {
+            // config.ini 可能有 "key = value" 空格寫法，逐行解析 key 比對。
+            let line_key = line.split('=').next().unwrap_or("").trim();
+            if line_key == *key {
                 *line = format!("{}={}", key, value);
                 found = true;
             }
@@ -429,38 +708,87 @@ fn patch_config(avd_dir: &Path, updates: &[(&str, String)]) -> Result<(), String
     fs::write(&cfg_path, lines.join("\n") + "\n").map_err(|e| e.to_string())
 }
 
+fn avd_ini_path(name: &str) -> PathBuf {
+    avd_home().join(format!("{}.ini", name))
+}
+fn avd_dir_path(name: &str) -> PathBuf {
+    avd_home().join(format!("{}.avd", name))
+}
+
+/// 清理建立失敗留下的半成品（僅用於本次新建、確認原本不存在的實例）。
+fn cleanup_avd_files(name: &str) {
+    let _ = fs::remove_file(avd_ini_path(name));
+    let _ = fs::remove_dir_all(avd_dir_path(name));
+}
+
 fn create_instance_inner(req: CreateReq) -> Result<String, String> {
     let name = req.name.trim().to_string();
     if name.is_empty()
+        || name.len() > 64
         || !name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
     {
-        return Err("實例名稱只能用英文、數字、底線與連字號。".to_string());
+        return Err("實例名稱只能用英文、數字、底線與連字號（最長 64 字）。".to_string());
     }
-    if !avdmanager_bat().exists() {
+    // Windows 保留裝置名不能當檔名
+    let upper = name.to_uppercase();
+    if ["CON", "PRN", "AUX", "NUL"].contains(&upper.as_str())
+        || (upper.len() == 4
+            && (upper.starts_with("COM") || upper.starts_with("LPT"))
+            && upper[3..].chars().all(|c| c.is_ascii_digit()))
+    {
+        return Err("這個名稱是 Windows 保留字，請換一個實例名稱。".to_string());
+    }
+    if !["31", "33", "34", "35"].contains(&req.api.as_str()) {
+        return Err("不支援的 Android 版本。".to_string());
+    }
+    if !(320..=3840).contains(&req.width)
+        || !(320..=3840).contains(&req.height)
+        || !(120..=640).contains(&req.dpi)
+        || !(512..=16384).contains(&req.ram_mb)
+        || !(1..=16).contains(&req.cores)
+    {
+        return Err("規格數值超出合理範圍，請重新選擇。".to_string());
+    }
+    if !cmdline_ready() {
         return Err("尚未完成首次安裝，請先下載 SDK 元件。".to_string());
     }
-    // 確保該 API 的系統映像已安裝
+    // 名稱衝突：絕不 --force 覆蓋既有實例資料
+    if avd_ini_path(&name).exists() || avd_dir_path(&name).exists() {
+        return Err(format!(
+            "實例名稱「{}」已存在，請換一個名稱（既有實例不會被覆蓋）。",
+            name
+        ));
+    }
+    // 確保該 API 的系統映像已安裝（以 system.img 存在為準，目錄存在不算）
     let image_pkg = format!("system-images;android-{};google_apis;x86_64", req.api);
-    let image_dir = sdk_root()
+    let image_img = sdk_root()
         .join("system-images")
         .join(format!("android-{}", req.api))
         .join("google_apis")
-        .join("x86_64");
-    if !image_dir.exists() {
+        .join("x86_64")
+        .join("system.img");
+    if !image_img.exists() {
         let sdk_arg = format!("--sdk_root={}", sdk_root().display());
-        run_cmd(&sdkmanager_bat().to_string_lossy(), &[&sdk_arg, &image_pkg])?;
+        run_cmd_timeout(&sdkmanager_bat().to_string_lossy(), &[&sdk_arg, &image_pkg], 3600)
+            .map_err(|e| format!("系統映像下載失敗，請檢查網路後重試。\n{}", e))?;
+        if !image_img.exists() {
+            return Err("系統映像下載後驗證失敗，請重試建立。".to_string());
+        }
     }
-    run_cmd_in(
+    let create_result = run_cmd_in_timeout(
         &avdmanager_bat().to_string_lossy(),
-        &[
-            "create", "avd", "--force", "-n", &name, "-k", &image_pkg,
-        ],
+        &["create", "avd", "-n", &name, "-k", &image_pkg],
         Some("no\n"),
-    )?;
-    let avd_dir = avd_home().join(format!("{}.avd", name));
-    patch_config(
+        180,
+    );
+    if let Err(e) = create_result {
+        cleanup_avd_files(&name);
+        return Err(format!("建立實例失敗（半成品已清理）：\n{}", e));
+    }
+    let avd_dir = avd_dir_path(&name);
+    if let Err(e) = patch_config(
         &avd_dir,
         &[
             ("hw.lcd.width", req.width.to_string()),
@@ -472,7 +800,14 @@ fn create_instance_inner(req: CreateReq) -> Result<String, String> {
             ("hw.gpu.mode", "auto".to_string()),
             ("fastboot.forceColdBoot", "no".to_string()),
         ],
-    )?;
+    ) {
+        cleanup_avd_files(&name);
+        return Err(format!("寫入實例規格失敗（半成品已清理）：{}", e));
+    }
+    if !avd_ini_path(&name).exists() {
+        cleanup_avd_files(&name);
+        return Err("建立實例後驗證失敗（半成品已清理），請重試。".to_string());
+    }
     Ok(format!("實例 {} 建立完成。", name))
 }
 
@@ -483,47 +818,132 @@ async fn create_instance(req: CreateReq) -> Result<String, String> {
         .map_err(|e| e.to_string())?
 }
 
-#[tauri::command]
-fn start_instance(name: String) -> Result<String, String> {
+fn start_instance_inner(name: String) -> Result<String, String> {
     if !emulator_exe().exists() {
-        return Err("尚未安裝模擬器引擎。".to_string());
+        return Err("尚未安裝模擬器引擎，請先完成首次安裝。".to_string());
     }
-    // 官方模擬器視窗（MVP）；gRPC 畫面嵌入列第二頁
-    base_command(&emulator_exe().to_string_lossy())
-        .args(["-avd", &name, "-no-boot-anim", "-accel", "on"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("啟動失敗：{}", e))?;
-    Ok(format!("實例 {} 啟動中，開機約需 30–90 秒。", name))
+    if !avd_ini_path(&name).exists() {
+        return Err(format!("找不到實例「{}」，清單可能已變更，請重新整理。", name));
+    }
+    if running_map().contains_key(&name) {
+        return Err(format!("實例 {} 已在執行中，不重複啟動。", name));
+    }
+    // 啟動輸出寫入 log 檔，立即閃退時能回報真正原因，不假成功。
+    let log_dir = app_root().join("logs");
+    let _ = fs::create_dir_all(&log_dir);
+    let log_path = log_dir.join(format!("emulator-{}.log", name));
+    let log_file = fs::File::create(&log_path).ok();
+    let mut cmd = base_command(&emulator_exe().to_string_lossy());
+    // 不強制 -accel on：加速未就緒時讓官方引擎自行降級並在訊息中警告。
+    cmd.args(["-avd", &name, "-no-boot-anim"]);
+    match log_file {
+        Some(f) => {
+            if let Ok(f2) = f.try_clone() {
+                cmd.stdout(Stdio::from(f)).stderr(Stdio::from(f2));
+            } else {
+                cmd.stdout(Stdio::null()).stderr(Stdio::null());
+            }
+        }
+        None => {
+            cmd.stdout(Stdio::null()).stderr(Stdio::null());
+        }
+    }
+    let mut child = cmd.spawn().map_err(|e| format!("啟動失敗：{}", e))?;
+    // 等 4 秒確認程序沒有立即退出（鎖定、加速、映像損壞等常見原因）
+    for _ in 0..8 {
+        std::thread::sleep(Duration::from_millis(500));
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let tail = fs::read_to_string(&log_path)
+                    .map(|t| tail_text(&t, 800))
+                    .unwrap_or_default();
+                return Err(format!(
+                    "實例 {} 啟動後立即結束（{}）。常見原因：同一實例被其他程式鎖定、硬體加速未就緒、系統映像損壞。\n{}",
+                    name, status, tail
+                ));
+            }
+            Ok(None) => {}
+            Err(_) => break,
+        }
+    }
+    let (_, accel_ok) = accel_status();
+    if accel_ok {
+        Ok(format!("實例 {} 啟動中，開機約需 30–90 秒。", name))
+    } else {
+        Ok(format!(
+            "實例 {} 啟動中，但硬體加速未就緒，速度會明顯變慢；建議依上方引導開啟 WHPX 與 BIOS 虛擬化。",
+            name
+        ))
+    }
+}
+
+#[tauri::command]
+async fn start_instance(name: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || start_instance_inner(name))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// 停止實例並等程序真的結束；回傳是否已確認停止。
+fn stop_instance_inner(name: &str) -> Result<String, String> {
+    let running = running_map();
+    let serial = match running.get(name) {
+        Some(s) if !s.is_empty() => s.clone(),
+        Some(_) => {
+            return Err(format!(
+                "實例 {} 程序在執行但 adb 尚未連上（可能還在開機），請稍候再試，或直接關閉模擬器視窗。",
+                name
+            ))
+        }
+        None => return Err(format!("實例 {} 目前沒有在執行。", name)),
+    };
+    run_cmd_timeout(&adb_exe().to_string_lossy(), &["-s", &serial, "emu", "kill"], 30)?;
+    for _ in 0..15 {
+        std::thread::sleep(Duration::from_secs(1));
+        if !running_map().contains_key(name) {
+            return Ok(format!("實例 {} 已停止。", name));
+        }
+    }
+    Err(format!(
+        "已送出停止指令，但實例 {} 程序仍在執行，請直接關閉模擬器視窗後再操作。",
+        name
+    ))
 }
 
 #[tauri::command]
 async fn stop_instance(name: String) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let running = running_map();
-        match running.get(&name) {
-            Some(serial) => {
-                run_cmd(&adb_exe().to_string_lossy(), &["-s", serial, "emu", "kill"])?;
-                Ok(format!("實例 {} 已停止。", name))
-            }
-            None => Err(format!("實例 {} 目前沒有在執行。", name)),
-        }
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || stop_instance_inner(&name))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
 async fn delete_instance(name: String) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        if let Some(serial) = running_map().get(&name) {
-            let _ = run_cmd(&adb_exe().to_string_lossy(), &["-s", serial, "emu", "kill"]);
+        if !avd_ini_path(&name).exists() && !avd_dir_path(&name).exists() {
+            return Err(format!("找不到實例「{}」，可能已刪除。", name));
         }
-        run_cmd(
+        // 安全順序：執行中先停止並確認程序結束，停不下來就中止刪除，絕不刪執行中實例。
+        if running_map().contains_key(&name) {
+            stop_instance_inner(&name)
+                .map_err(|e| format!("刪除中止：{}\n請先停止實例再刪除。", e))?;
+        }
+        let delete_result = run_cmd_timeout(
             &avdmanager_bat().to_string_lossy(),
             &["delete", "avd", "-n", &name],
-        )?;
+            120,
+        );
+        if avd_ini_path(&name).exists() || avd_dir_path(&name).exists() {
+            // avdmanager 失敗或殘留時手動清理並驗證
+            cleanup_avd_files(&name);
+        }
+        if avd_ini_path(&name).exists() || avd_dir_path(&name).exists() {
+            let detail = delete_result.err().unwrap_or_default();
+            return Err(format!(
+                "實例 {} 刪除未完成（檔案可能被占用），請關閉相關視窗後重試。\n{}",
+                name, detail
+            ));
+        }
         Ok(format!("實例 {} 已刪除。", name))
     })
     .await
@@ -532,26 +952,77 @@ async fn delete_instance(name: String) -> Result<String, String> {
 
 // ---------- APK 安裝與截圖 ----------
 
-fn first_running_serial() -> Result<String, String> {
-    running_map()
-        .values()
-        .next()
-        .cloned()
-        .ok_or_else(|| "沒有執行中的實例，請先啟動一個實例。".to_string())
+/// 選定操作目標實例：無執行中、還在開機、多個執行中都明確回報，不亂選一個。
+fn target_instance() -> Result<(String, String), String> {
+    let running = running_map();
+    let mut ready: Vec<(String, String)> = running
+        .into_iter()
+        .filter(|(_, serial)| !serial.is_empty())
+        .collect();
+    ready.sort();
+    match ready.len() {
+        0 => Err("沒有已開機完成的執行中實例，請先啟動一個實例並等它進桌面。".to_string()),
+        1 => match ready.into_iter().next() {
+            Some(v) => Ok(v),
+            None => Err("沒有執行中的實例，請先啟動一個實例。".to_string()),
+        },
+        _ => Err(format!(
+            "目前有 {} 個實例執行中（{}），為避免裝錯裝置，請先停止其他實例，只留一個再操作。",
+            ready.len(),
+            ready
+                .iter()
+                .map(|(n, _)| n.as_str())
+                .collect::<Vec<_>>()
+                .join("、")
+        )),
+    }
+}
+
+fn ensure_booted(serial: &str, name: &str) -> Result<(), String> {
+    let out = run_cmd_timeout(
+        &adb_exe().to_string_lossy(),
+        &["-s", serial, "shell", "getprop", "sys.boot_completed"],
+        20,
+    )?;
+    if out.trim() == "1" {
+        Ok(())
+    } else {
+        Err(format!("實例 {} 還在開機中，請等進桌面後再操作。", name))
+    }
 }
 
 #[tauri::command]
 async fn install_apk(path: String) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        let file_name = Path::new(&path)
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| path.clone());
         if !path.to_lowercase().ends_with(".apk") {
-            return Err("只接受 .apk 檔案。".to_string());
+            return Err(format!("「{}」不是 .apk 檔案，已略過。", file_name));
         }
-        let serial = first_running_serial()?;
-        let out = run_cmd(
+        let meta = fs::metadata(&path)
+            .map_err(|_| format!("找不到檔案「{}」，可能已被移動或刪除。", file_name))?;
+        if meta.len() == 0 {
+            return Err(format!("「{}」是空檔案，無法安裝。", file_name));
+        }
+        let (name, serial) = target_instance()?;
+        ensure_booted(&serial, &name)?;
+        let out = run_cmd_timeout(
             &adb_exe().to_string_lossy(),
             &["-s", &serial, "install", "-r", "-g", &path],
+            600,
         )?;
-        Ok(format!("安裝結果：{}", out.trim()))
+        // adb install 偶爾結束碼為 0 但輸出含 Failure，必須檢查 Success 字樣。
+        if out.contains("Success") {
+            Ok(format!("「{}」已安裝到實例 {}。", file_name, name))
+        } else {
+            Err(format!(
+                "「{}」安裝失敗：{}",
+                file_name,
+                tail_text(out.trim(), 600)
+            ))
+        }
     })
     .await
     .map_err(|e| e.to_string())?
@@ -587,25 +1058,43 @@ struct ScreenshotResult {
 #[tauri::command]
 async fn take_screenshot() -> Result<ScreenshotResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let serial = first_running_serial()?;
-        let out = base_command(&adb_exe().to_string_lossy())
-            .args(["-s", &serial, "exec-out", "screencap", "-p"])
-            .output()
-            .map_err(|e| e.to_string())?;
-        if !out.status.success() || out.stdout.is_empty() {
-            return Err("截圖失敗，實例可能還在開機中。".to_string());
-        }
+        let (name, serial) = target_instance()?;
+        ensure_booted(&serial, &name)?;
         let dir = app_root().join("screenshots");
-        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        fs::create_dir_all(&dir)
+            .map_err(|e| format!("無法建立截圖目錄 {}：{}", dir.display(), e))?;
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
+            .map(|d| d.as_millis())
             .unwrap_or(0);
         let file = dir.join(format!("screenshot-{}.png", stamp));
-        fs::write(&file, &out.stdout).map_err(|e| e.to_string())?;
+        let remote = "/sdcard/liuyun-screenshot.png";
+        run_cmd_timeout(
+            &adb_exe().to_string_lossy(),
+            &["-s", &serial, "shell", "screencap", "-p", remote],
+            30,
+        )
+        .map_err(|e| format!("截圖失敗（實例 {}）：{}", name, tail_text(&e, 400)))?;
+        let pull = run_cmd_timeout(
+            &adb_exe().to_string_lossy(),
+            &["-s", &serial, "pull", remote, &file.to_string_lossy()],
+            60,
+        );
+        let _ = run_cmd_timeout(
+            &adb_exe().to_string_lossy(),
+            &["-s", &serial, "shell", "rm", "-f", remote],
+            15,
+        );
+        pull.map_err(|e| format!("截圖存檔失敗：{}", tail_text(&e, 400)))?;
+        let data = fs::read(&file).map_err(|e| format!("讀取截圖檔失敗：{}", e))?;
+        // 驗證 PNG 檔頭，避免把錯誤輸出當截圖假成功
+        if data.len() < 8 || data[0..4] != [0x89, b'P', b'N', b'G'] {
+            let _ = fs::remove_file(&file);
+            return Err("截圖內容異常，已刪除壞檔，請等實例進桌面後重試。".to_string());
+        }
         Ok(ScreenshotResult {
             path: file.display().to_string(),
-            data_url: format!("data:image/png;base64,{}", base64_encode(&out.stdout)),
+            data_url: format!("data:image/png;base64,{}", base64_encode(&data)),
         })
     })
     .await
@@ -614,13 +1103,15 @@ async fn take_screenshot() -> Result<ScreenshotResult, String> {
 
 #[tauri::command]
 fn open_url(url: String) -> Result<(), String> {
-    if !url.starts_with("https://") {
-        return Err("只允許 https 連結。".to_string());
+    if !url.starts_with("https://")
+        || url.chars().any(|c| matches!(c, '"' | '&' | '^' | '%' | '|' | '<' | '>' | ' '))
+    {
+        return Err("只允許安全的 https 連結。".to_string());
     }
-    base_command("cmd")
-        .args(["/C", "start", "", &url])
+    base_command("rundll32")
+        .args(["url.dll,FileProtocolHandler", &url])
         .spawn()
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| format!("開啟連結失敗：{}", e))?;
     Ok(())
 }
 
